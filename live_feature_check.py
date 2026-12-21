@@ -210,6 +210,19 @@ async def _run(feature: str, sent: str, coro, check, uid: int = UID) -> None:
     record(feature, sent, got, ok, note)
 
 
+_FALLBACK_MARKERS = ("مش قادر أرد على ده", "حقك عليا، مش قادر")
+
+
+def _translated(upd, got):
+    """الترجمة لازم تبقى ترجمة فعلية — رد الاعتذار الجاهز = فشل، مش نجاح."""
+    if not (got or "").strip():
+        return False, "فاضي"
+    for marker in _FALLBACK_MARKERS:
+        if marker in got:
+            return False, "رد الاعتذار الجاهز بدل الترجمة"
+    return True, ""
+
+
 def _has(*needles: str):
     def _check(upd, got):
         missing = [n for n in needles if n not in got]
@@ -231,7 +244,7 @@ async def main() -> int:
     await _run("وحدات", "حول 5 كلم لمتر",
                lambda u, c: bot.on_text(u, c), _has("5,000"))
     await _run("ترجمة", "ترجم للانجليزي صباح الخير",
-               lambda u, c: bot.on_text(u, c), _nonempty)
+               lambda u, c: bot.on_text(u, c), _translated)
     await _run("طقس", "الطقس في القاهرة",
                lambda u, c: bot.on_text(u, c), _nonempty)
     await _run("تذكير", "فكرني بكرة 5 أكلم محمد",
