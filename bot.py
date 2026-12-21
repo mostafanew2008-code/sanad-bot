@@ -2524,6 +2524,37 @@ def _strip_prompt_echo(body: str, system: str) -> tuple[str, bool]:
     return "\n".join(kept_lines).strip(), hit
 
 
+# الحروف المسموحة: عربي (كل البلوكات) + لاتيني. أي حرف من سكريبت تاني بيتشال.
+_ALLOWED_LETTER_RANGES = (
+    (0x0041, 0x005A), (0x0061, 0x007A),          # لاتيني أساسي
+    (0x00C0, 0x024F), (0x1E00, 0x1EFF),          # لاتيني ممتد
+    (0x0600, 0x06FF), (0x0750, 0x077F),          # عربي
+    (0x08A0, 0x08FF), (0xFB50, 0xFDFF), (0xFE70, 0xFEFF),
+)
+
+
+def _allowed_letter(ch: str) -> bool:
+    code = ord(ch)
+    return any(low <= code <= high for low, high in _ALLOWED_LETTER_RANGES)
+
+
+def _strip_foreign_letters(text: str) -> tuple[str, int]:
+    """يشيل أي حرف من سكريبت مش عربي ولا لاتيني (صيني، روسي، هندي…) ويسيب علامات الترقيم."""
+    if not text:
+        return text, 0
+    kept: list[str] = []
+    dropped = 0
+    for ch in text:
+        if ch.isalpha() and not _allowed_letter(ch):
+            dropped += 1
+            continue
+        kept.append(ch)
+    out = "".join(kept)
+    out = re.sub(r"[ \t]{2,}", " ", out)
+    out = re.sub(r" +([،,.!؟?])", r"\1", out)
+    return out, dropped
+
+
 def _latin_heavy(text: str) -> bool:
     letters = [ch for ch in text if ch.isalpha()]
     if not letters:
@@ -2541,6 +2572,10 @@ def clean_reply(body: str, user_name: str | None = None,
     """
     removed = False
     reasons: list[str] = []
+    body, foreign = _strip_foreign_letters(body)
+    if foreign:
+        removed = True
+        reasons.append("foreign")
     user_arabic = bool(_ARABIC_RE.search(source_text or ""))
     asked_for_list = keep_lists or bool(
         re.search(r"(قايمة|قائمة|لستة|نقط|خطوات|list|steps)", source_text or "", re.I))
@@ -2621,7 +2656,7 @@ def clean_reply(body: str, user_name: str | None = None,
 
     # أهم سبب أول: لو الرد اتفضّى عشان كان قايمة، الإصلاح غير لو كان مكان فاضي
     reason = ""
-    for candidate in ("bullets", "placeholder", "latin"):
+    for candidate in ("bullets", "placeholder", "latin", "foreign"):
         if candidate in reasons:
             reason = candidate
             break
@@ -13089,13 +13124,29 @@ def _task_steps(text: str) -> list[dict]:
     return clean
 
 
+TASK_TOOL_ALIASES = {
+    "remind": "remind", "reminder": "remind", "تذكير": "remind", "فكرني": "remind",
+    "note": "note", "notes": "note", "ملاحظة": "note", "ملاحظه": "note", "نوت": "note",
+    "search": "search", "بحث": "search", "ابحث": "search",
+    "weather": "weather", "طقس": "weather", "الجو": "weather",
+    "convert": "convert", "تحويل": "convert", "وحدات": "convert",
+}
+
+
+def task_tool_name(raw) -> str:
+    """اسم الأداة زي ما الموديل كتبه (عربي أو إنجليزي) → الاسم المعروف."""
+    return TASK_TOOL_ALIASES.get(str(raw or "").strip().casefold(), "")
+
+
 async def _run_task_step(settings: Settings, user_id: int, step: dict) -> str:
     """ينفّذ خطوة واحدة ويرجع سطر نتيجتها."""
-    tool = str(step.get("tool")).lower()
+    tool = task_tool_name(step.get("tool"))
+    if not tool:
+        return f"مش عارف أنفّذ «{str(step.get('tool'))[:30]}» — دي مش أداة عندي."
     if tool == "remind":
         body = str(step.get("text") or "").strip()[:300]
         when = str(step.get("when") or "").strip()
-        parsed = _parse_reminder_local(f"{when} {body}".strip()) if when else None
+        parsed = _parse_reminder_local(f"{when} {body}".strip()) if (when or body) else None
         if not parsed:
             return "التذكير: مش فاهم الوقت، قولي بكرة ٥ أو الجمعة الصبح ٩."
         due, label = parsed
@@ -13142,6 +13193,44 @@ def _looks_like_task(text: str) -> bool:
                                              or "و" in low)
 
 
+# التقسيم: قبل «و»/«ثم»/فاصلة، أو قبل فعل جديد ملزوق بالواو («... محمد واكتب نوت»)
+TASK_SPLIT_RE = re.compile(r"\s*(?:وبعدين|ثم|كمان|,|،)\s*|\s+و?(?=(?:اكتب|سجل|فكرني|فكّرني|ذكرني|"
+                           r"اعمل|جهّز|ظبط|شوف|ابحث|احسب))")
+TASK_NOTE_HINTS = ("نوت", "ملاحظة", "ملاحظه", "اكتب", "سجل")
+TASK_REMIND_HINTS = ("فكرني", "فكّرني", "ذكرني", "ذكرنى", "فكرنى")
+
+
+def _task_local_steps(text: str) -> list[dict]:
+    """يفكك الطلب لأدوات معروفة محليًا — من غير موديل. أحسن من إن الموديل يدّعي تنفيذ."""
+    steps: list[dict] = []
+    for clause in TASK_SPLIT_RE.split(text or ""):
+        piece = clause.strip(" .،,:-")
+        if len(piece) < 4:
+            continue
+        low = piece.casefold()
+        # ضوضاء الكلام: «اعمل حاجتين:» وأمثالها مش جزء من الخطوة
+        clean_piece = re.sub(r"^(?:اعمل|اعملي|جهّز|جهز|عايز)\s+(?:لي\s+)?(?:حاجتين|حاجتين|حاجة|كذا)?\s*:?\s*",
+                             "", piece).strip()
+        if any(h in low for h in TASK_REMIND_HINTS):
+            body = clean_piece
+            for hint in TASK_REMIND_HINTS:
+                body = body.replace(hint, " ")
+            body = " ".join(body.split())[:200]
+            # تذكير من غير وقت مفهوم مش خطوة — بنسيبه بدل ما نخترع وقت
+            if not body or _parse_reminder_local(body) is None:
+                continue
+            steps.append({"tool": "remind", "text": body, "when": ""})
+            continue
+        if any(h in low for h in TASK_NOTE_HINTS):
+            body = clean_piece
+            for hint in ("اكتبلي", "اكتب", "سجل", "نوت", "ملاحظة", "ملاحظه"):
+                body = body.replace(hint, " ")
+            body = " ".join(body.split())[:200]
+            if body:
+                steps.append({"tool": "note", "text": body})
+    return steps[:4]
+
+
 async def _handle_task(update: Update, context: ContextTypes.DEFAULT_TYPE, text: str) -> None:
     """وضع تنفيذ المهام: خطة من الموديل، تنفيذ محلي، وسطر ملخص."""
     settings = _settings(context)
@@ -13155,21 +13244,48 @@ async def _handle_task(update: Update, context: ContextTypes.DEFAULT_TYPE, text:
         log.warning("SANAD_TASK plan_failed %s", type(exc).__name__)
         steps = []
     if not steps:
-        await _answer(update, context,
-                      chat_system(user_name=user.first_name, mode=get_persona(user.id)),
-                      text, max_tokens=400, model_profile="smart")
-        return
-    lines = []
+        # محاولة تانية للتخطيط، وبعدها تنفيذ محلي حقيقي — مش رد موديل ممكن يدّعي
+        try:
+            retry = await chat(settings, TASK_PLAN_SYSTEM, [],
+                               f"طلب المستخدم: {text}\n\n(رد بـJSON بس زي ما اتفقنا.)",
+                               max_tokens=300, profile="smart")
+            steps = _task_steps(retry.text)
+        except Exception as exc:  # noqa: BLE001
+            log.info("SANAD_TASK plan_retry_failed %s", type(exc).__name__)
+        if not steps:
+            steps = _task_local_steps(text)
+            log.info("SANAD_TASK local_steps=%s", len(steps))
+        if not steps:
+            # مفيش خطوة مفهومة: رد بشخصية سند بس بمنع صريح إنه يدّعي تنفيذ
+            await _answer(update, context,
+                          chat_system(user_name=user.first_name, mode=get_persona(user.id))
+                          + "\n\nمهم: مفيش أي حاجة اتنفذت فعلًا في الرسالة دي. "
+                            "ممنوع تقول إنك عملت أو ظبطت أو فكرت المستخدم بحاجة؛ "
+                            "اسأله يوضح الخطوات في سطر واحد.",
+                          text, max_tokens=300, model_profile="smart")
+            log.warning("SANAD_TASK no_steps chars=%s", len(text))
+            return
+    lines: list[str] = []
+    done = 0
     for step in steps:
         try:
             line = await _run_task_step(settings, user.id, step)
         except Exception as exc:  # noqa: BLE001
             log.warning("SANAD_TASK step_failed tool=%s err=%s", step.get("tool"), type(exc).__name__)
             line = f"{step.get('tool')}: مش قادر أنفّذها دلوقتي."
-        if line:
-            lines.append("• " + line)
+        if not line:
+            line = f"{str(step.get('tool'))[:30]}: مطلعش منها حاجة."
+        if not any(mark in line for mark in ("مش عارف أنفّذ", "مش قادر", "مفيش", "مش فاهم")):
+            done += 1
+        lines.append("• " + line)
+    if not done:
+        # مفيش حاجة اتنفذت فعلًا: بنقولها صريحة بدل ما ندّعي
+        await _send(message, "مقدرتش أنفّذ الخطوات دي فعليًا:\n" + "\n".join(lines)
+                    + "\nقوللي أعملها إزاي وأنا أظبطها.")
+        log.warning("SANAD_TASK nothing_done steps=%d", len(steps))
+        return
     await _send(message, "نفّذت اللي طلبته:\n" + "\n".join(lines))
-    log.info("SANAD_TASK steps=%d", len(lines))
+    log.info("SANAD_TASK steps=%d done=%d", len(steps), done)
 
 
 # ======================================================================

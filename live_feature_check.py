@@ -476,10 +476,30 @@ async def main() -> int:
         await bot.on_text(upd, ctx)
 
     def _task_check(upd, got):
-        return ("فكرتك" in got or "حفظت الملاحظة" in got, "مفيش تنفيذ")
+        executed = ("فكرتك" in got or "حفظت الملاحظة" in got or "البحث عن" in got
+                    or "الطقس:" in got or "التحويل:" in got)
+        claims = ("نفّذت اللي طلبته" in got or "بجهّز الخطوات" in got)
+        if executed:
+            return True, ""
+        if claims:
+            return False, "بيدّعي تنفيذ من غير فعل مسجّل"
+        return False, "مفيش تنفيذ"
 
     await _run("تنفيذ مهمة", "اعمل حاجتين: فكرني بكرة ٥ أكلم محمد واكتب نوت الاجتماع",
                _task, _task_check)
+
+    # ---------- سكريبت غريب في الرد ----------
+    async def _foreign_flow(upd, ctx):
+        cleaned, meta = bot.clean_reply("باعت者的 البضاعة وصلت يا مصطفى", "مصطفى", "وصلت؟")
+        kept = all(ch in cleaned for ch in "باعت البضاعة وصلت")
+        has_cjk = any("\u4e00" <= ch <= "\u9fff" for ch in cleaned)
+        upd.effective_message.sent.append(f"نضيف={kept} فيه_صيني={has_cjk}")
+
+    def _foreign_check(upd, got):
+        ok = "نضيف=True" in got and "فيه_صيني=False" in got
+        return (ok, "" if ok else "سكريبت غريب عدّى")
+
+    await _run("سكريبت غريب", "رد فيه حروف صيني", _foreign_flow, _foreign_check, uid=OWNER)
 
     # ---------- صوت على الطلب ----------
     async def _say(upd, ctx):
