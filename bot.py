@@ -24,6 +24,7 @@ import secrets
 import shutil
 import socket
 import sqlite3
+import subprocess
 import sys
 import tempfile
 import threading
@@ -9493,6 +9494,116 @@ def _photo_payload(data: bytes) -> bytes:
         raise ValueError("invalid image") from exc
 
 
+# ======================================================================
+# محاضرة صوتية: تقطيع، تفريغ، وبعدها نفس الملخص والأسئلة
+# ======================================================================
+
+LECTURE_HINTS = ("محاضرة", "محاضره", "المحاضرة", "lecture")
+LECTURE_CHUNK_SECONDS = 480        # ٨ دقايق للجزء
+LECTURE_MAX_CHUNKS = 3             # ٢٤ دقيقة في النسخة الأولى
+LECTURE_ASR_SYSTEM = """انت بتفرّغ تسجيلات محاضرات.
+اكتب الكلام اللي في التسجيل زي ما هو، بنفس اللغة واللهجة، من غير شرح ولا تلخيص ولا تعليق.
+لو فيه كلام مش مفهوم اكتب [مش واضح]. لو مفيش كلام خالص اكتب: (مفيش كلام)."""
+
+
+def lecture_ffmpeg() -> str:
+    """مسار ffmpeg من imageio-ffmpeg (متثبت في المتطلبات)."""
+    try:
+        import imageio_ffmpeg
+        return imageio_ffmpeg.get_ffmpeg_exe()
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def lecture_chunk(path: str, workdir: str, seconds: int = LECTURE_CHUNK_SECONDS,
+                  max_chunks: int = LECTURE_MAX_CHUNKS) -> list[str]:
+    """يقسّم التسجيل لأجزاء متساوية. بيرجع مسارات الأجزاء (بحد أقصى max_chunks)."""
+    exe = lecture_ffmpeg()
+    if not exe or not os.path.exists(path):
+        return []
+    pattern = os.path.join(workdir, "part-%03d.mp3")
+    cmd = [exe, "-hide_banner", "-loglevel", "error", "-y", "-i", path,
+           "-f", "segment", "-segment_time", str(max(1, int(seconds))),
+           "-c:a", "libmp3lame", "-ar", "16000", "-ac", "1", pattern]
+    try:
+        subprocess.run(cmd, check=False, capture_output=True, timeout=600)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("SANAD_LECTURE chunk_failed %s", type(exc).__name__)
+        return []
+    parts = sorted(Path(workdir).glob("part-*.mp3"))
+    return [str(p) for p in parts[:max(1, max_chunks)]]
+
+
+async def _lecture_transcribe(update: Update, context: ContextTypes.DEFAULT_TYPE,
+                             parts: list[str]) -> str:
+    """يفرّغ كل جزء ويرجّع النص بترتيب الأجزاء."""
+    settings = _settings(context)
+    chunks: list[str] = []
+    for index, part in enumerate(parts, 1):
+        try:
+            with open(part, "rb") as fh:
+                data = fh.read()
+            reply = await chat(settings, LECTURE_ASR_SYSTEM, [],
+                               f"ده الجزء {index} من {len(parts)} من محاضرة. فرّغه.",
+                               attachments=[Attachment("audio/mp3", data)],
+                               max_tokens=2400, profile="smart")
+            body = _strip_prompt_echo(_plain(reply.text), LECTURE_ASR_SYSTEM)[0]
+            if body and "مفيش كلام" not in body:
+                chunks.append(f"(الجزء {index})\n{body}")
+        except Exception as exc:  # noqa: BLE001
+            log.warning("SANAD_LECTURE asr_failed n=%s err=%s", index, type(exc).__name__)
+    return "\n\n".join(chunks)
+
+
+async def _lecture_flow(update: Update, context: ContextTypes.DEFAULT_TYPE,
+                        voice, data: bytes, mime: str) -> None:
+    """محاضرة → تفريغ + ملخص + أهم النقاط + أسئلة."""
+    message = update.effective_message
+    user = update.effective_user
+    duration = getattr(voice, "duration", 0) or 0
+    if isinstance(duration, timedelta):
+        duration = duration.total_seconds()
+    workdir = tempfile.mkdtemp(prefix="sanad-lecture-")
+    src = os.path.join(workdir, "lecture" + (".ogg" if mime.endswith("ogg") else ".m4a"))
+    try:
+        with open(src, "wb") as fh:
+            fh.write(data)
+        parts = await asyncio.to_thread(lecture_chunk, src, workdir)
+        if not parts:
+            await _send(message, "مش قادر أقسّم التسجيل ده. ابعت فويس عادي أو ملف MP3.")
+            return
+        covered = min(int(duration) or LECTURE_CHUNK_SECONDS * len(parts),
+                      LECTURE_CHUNK_SECONDS * len(parts))
+        note = ""
+        if duration and duration > LECTURE_CHUNK_SECONDS * len(parts) + 5:
+            note = (f"\n(فرّغت أول {_ar_num(round(covered / 60))} دقيقة من أصل "
+                    f"{_ar_num(round(duration / 60))} — ابعت الباقي في تسجيل تاني.)")
+        await _send(message, f"بسمع المحاضرة ({_ar_num(len(parts))} جزء)…")
+        transcript = await _lecture_transcribe(update, context, parts)
+        if len(transcript.strip()) < 50:
+            await _send(message, "التسجيل مطلعش كلام مفهوم. جرّب تسجيل أوضح أو أقرب للسبورة.")
+            return
+        out = Path(workdir) / "transcript.txt"
+        out.write_text(transcript, encoding="utf-8")
+        with open(out, "rb") as fh:
+            try:
+                await message.reply_document(document=fh, filename="تفريغ-المحاضرة.txt",
+                                             caption="التفريغ الكامل." + note)
+            except TelegramError as exc:
+                log.warning("SANAD_LECTURE transcript_send_failed %s", type(exc).__name__)
+        await _lesson_pack(update, context, transcript, title="محاضرة",
+                           source="محاضرة صوتية")
+        log.info("SANAD_LECTURE parts=%s chars=%s user=%s", len(parts), len(transcript),
+                 uid_tag(user.id))
+    finally:
+        try:
+            for path in Path(workdir).glob("*"):
+                path.unlink(missing_ok=True)
+            os.rmdir(workdir)
+        except OSError:
+            pass
+
+
 async def on_voice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """فويس نوت → نص مكتوب + ملخص ٣ سطور + المطلوب."""
     settings = _settings(context)
@@ -9509,8 +9620,28 @@ async def on_voice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     duration = getattr(voice, "duration", 0) or 0
     if isinstance(duration, timedelta):
         duration = duration.total_seconds()
+    caption_low = (message.caption or "").strip().casefold()
+    # المحاضرة بتتفتح بالكلام مع التسجيل («محاضرة»)، مش بالطول لوحده
+    wants_lecture = any(h in caption_low for h in LECTURE_HINTS)
+    if wants_lecture:
+        if not await _gate(update, context):
+            return
+        try:
+            tg_file = await context.bot.get_file(voice.file_id)
+            data = bytes(await tg_file.download_as_bytearray())
+        except TelegramError as exc:
+            log.warning("SANAD_LECTURE download_failed %s", type(exc).__name__)
+            await _send(message, "مش قادر أنزّل التسجيل. جرّب تبعته تاني.")
+            return
+        mime = (getattr(voice, "mime_type", None) or "audio/ogg").split(";", 1)[0].strip().lower()
+        if data.startswith(b"OggS"):
+            mime = "audio/ogg"
+        await _lecture_flow(update, context, voice, data, mime)
+        return
     if duration > settings.max_voice_seconds:
-        await _send(message, f"الفويس أطول من {settings.max_voice_seconds} ثانية. قسّمه لمقاطع أقصر وابعت كل واحد لوحده.")
+        await _send(message, f"الفويس أطول من {settings.max_voice_seconds} ثانية. "
+                             "قسّمه لمقاطع أقصر، أو لو دي محاضرة ابعتها واكتب معاها "
+                             "«محاضرة» وأنا أفرّغها وأطلعلك ملخص وأسئلة.")
         return
     if size > settings.max_file_mb * 1024 * 1024:
         await _send(message, f"التسجيل كبير أوي (أكتر من {settings.max_file_mb} ميجا). جرب تسجيل أقصر 🙏")

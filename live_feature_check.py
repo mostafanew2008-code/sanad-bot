@@ -388,6 +388,25 @@ async def main() -> int:
 
     await _run("PDF ممسوح", "ملف ملزمة صفحاته صور", _scan_flow, _scan_check, uid=OWNER)
 
+    # ---------- محاضرة: تقطيع الصوت ----------
+    async def _lecture_flow_check(upd, ctx):
+        import subprocess as _sp
+        import tempfile as _tmp
+        exe = bot.lecture_ffmpeg()
+        workdir = _tmp.mkdtemp()
+        src = os.path.join(workdir, "lecture.mp3")
+        _sp.run([exe, "-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi",
+                 "-i", "sine=frequency=440:duration=14", "-c:a", "libmp3lame",
+                 "-ar", "16000", "-ac", "1", src], check=False, capture_output=True)
+        parts = bot.lecture_chunk(src, workdir, seconds=5, max_chunks=4)
+        upd.effective_message.sent.append(f"أجزاء: {len(parts)} سليم={all(os.path.getsize(p) > 0 for p in parts)}")
+
+    def _lecture_check(upd, got):
+        return ("أجزاء: 3" in got and "سليم=True" in got,
+                "" if "أجزاء: 3" in got else "التقطيع فشل")
+
+    await _run("محاضرة", "تسجيل محاضرة ١٤ ثانية", _lecture_flow_check, _lecture_check, uid=OWNER)
+
     # ---------- ملزمة: تلخيص وأسئلة ----------
     study_text = ("الحرارة شكل من أشكال الطاقة، وبتنتقل من الجسم الأسخن للأبرد لحد ما يتساوى "
                   "الاتنين. الضغط هو القوة المؤثرة على وحدة المساحة. ") * 6
