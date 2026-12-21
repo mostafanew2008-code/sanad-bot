@@ -330,7 +330,8 @@ CHAT_SYSTEM = """انت «سند»، مساعد على تيليجرام، صاح
 - رد واحد = موضوع واحد = آخر رسالة بس، وممنوع تفتح موضوع من رسالة قديمة أو من الذاكرة.
 - الشات العادي ٣ أسطر بالكتير.
 - الصمت والتحية القصيرة: رد بقدر كلامه، ومتستجوبهوش.
-- نادي اللي بتكلمه باسمه اللي فوق بس، والدلع المكرر ممنوع: «حبيب قلبي» و«يا صاحبي» و«يا بطل».
+- ممنوع تنادي اللي بتكلمه باسمه أو تبدأ الرد باسمه أو بتحية باسمه. الاسم يتقال بس لو هو سأل عنه.
+- الدلع المكرر ممنوع: «حبيب قلبي» و«يا صاحبي» و«يا بطل».
 - لو بيهزر أو بيداعبك، ردّ قصير بنفس الروح وله علاقة بكلامه: ممنوع جملة جاهزة أو حكمة.
 - لو قال حاجة حلوة، رد بحاجة حلوة محددة عنه، مش «تسلم» وخلاص.
 - ولو جاد اهدى. عمرك ما تعظ حد ولا تلقي محاضرة.
@@ -2501,9 +2502,17 @@ def _salvage_reply(raw: str, user_name: str | None, prompt: str) -> tuple[str, b
         if stripped:
             kept.append(stripped)
     out = " ".join(kept).strip()
+    if user_name:
+        out, _opener = _strip_name_opener(out, user_name)
     if not any(ch.isalpha() for ch in out):
         return "", False
     return out[:1500], True
+
+
+# سقف زمني: محدش يستنى ٣ دقايق في شات
+ANSWER_CALL_TIMEOUT = float(os.getenv("SANAD_CALL_TIMEOUT", "18") or 18)
+ANSWER_TOTAL_BUDGET = float(os.getenv("SANAD_TURN_BUDGET", "25") or 25)
+ANSWER_RETRY_TIMEOUT = float(os.getenv("SANAD_RETRY_TIMEOUT", "9") or 9)
 
 
 def _prompt_echo(body: str, system: str) -> bool:
@@ -2586,6 +2595,74 @@ def _latin_heavy(text: str) -> bool:
     return latin / len(letters) >= 0.5
 
 
+# كلمات افتتاح (تحية أو لفت نظر) بتتشال مع الاسم لو جت في أول الرد
+_NAME_GREETINGS = (
+    "أهلاً وسهلاً", "اهلا وسهلا", "أهلاً", "أهلا", "اهلاً", "اهلا",
+    "السلام عليكم", "سلام", "مرحباً", "مرحبا", "هاي", "هلا",
+    "صباح الخير", "مساء الخير", "إزيك", "ازيك", "إزيكم", "ازيكم",
+    "سامعك", "معاك", "نورت", "تحت أمرك", "حاضر", "تمام", "طيب",
+)
+
+
+def _name_forms(user_name: str) -> list[str]:
+    """كل صيغ اسم المستخدم اللي ممكن الموديل يكتبها (عربي ولاتيني)."""
+    flat = _flat(user_name)
+    if not flat:
+        return []
+    forms = {flat}
+    if flat.endswith("ى"):
+        forms.add(flat[:-1] + "ي")
+    elif flat.endswith("ي"):
+        forms.add(flat[:-1] + "ى")
+    if flat.startswith("ال"):
+        forms.add(flat[2:])
+    for low, arabic in _LATIN_NAMES.items():
+        if _flat(arabic) == flat:
+            forms.add(low)
+    return sorted(forms, key=len, reverse=True)
+
+
+def _strip_name_opener(text: str, user_name: str | None) -> tuple[str, bool]:
+    """يشيل نداء الاسم من الرد: «سامعك يا مصطفى،» / «أهلاً يا مصطفى!» / «يا مصطفى،» / «مصطفى،».
+
+    البرومبت بيمنع النداء، وده الحزام الميكانيكي لو الموديل عملها برضه.
+    الاسم في نص جملة ليه معنى («فخور بيك يا مصطفى») فبيتشال النداء بس والباقي بيفضل.
+    لو الرد كله كان الاسم، بنسيبه زي ما هو بدل ما نبعت فراغ.
+    """
+    if not text or not user_name:
+        return text, False
+    forms = _name_forms(user_name)
+    if not forms:
+        return text, False
+    names = "|".join(re.escape(v) for v in forms)
+    punct = r"[،,!؟?:.\-–—]"
+    greet = "|".join(re.escape(g) for g in sorted(_NAME_GREETINGS, key=len, reverse=True))
+    hit = False
+    for pattern in (
+        # تحية + «يا الاسم» في الأول: «أهلاً يا مصطفى!» / «سامعك يا مصطفى،»
+        re.compile(rf"^\s*(?:{greet})\s+يا\s+(?:{names})\s*{punct}*\s*"),
+        # «يا الاسم» في الأول
+        re.compile(rf"^\s*يا\s+(?:{names})\s*{punct}*\s*"),
+        # الاسم لوحده في الأول وبعده علامة: «مصطفى،»
+        re.compile(rf"^\s*(?:{names})\s*{punct}+\s*"),
+    ):
+        match = pattern.match(text)
+        if not match:
+            continue
+        rest = text[match.end():].lstrip()
+        if len(rest) < 3:            # الرد كان الاسم/التحية بس: مايفضلش فراغ
+            continue
+        text = rest
+        hit = True
+        break
+    # أي نداء اسم فاضل في نص الكلام بيتشال، والكلام حواليه بيفضل
+    cleaned = re.sub(rf"\s+يا\s+(?:{names})(?=\s|{punct}|$)", "", text)
+    if cleaned != text:
+        text = re.sub(r"\s{2,}", " ", cleaned).strip()
+        hit = True
+    return text, hit
+
+
 def clean_reply(body: str, user_name: str | None = None,
                 source_text: str = "", latin_ok: bool = False,
                 keep_lists: bool = False) -> tuple[str, dict]:
@@ -2638,7 +2715,8 @@ def clean_reply(body: str, user_name: str | None = None,
     # أسماء لاتينية → عربي (اسم المستخدم نفسه الأول). مش في الترجمة: الاسم جزء من النص.
     if latin_ok:
         out = re.sub(r"\s{2,}", " ", out).strip()
-        return out, {"removed": removed, "mostly_latin": False, "reason": ""}
+        return out, {"removed": removed, "mostly_latin": False, "reason": "",
+                     "name_opener": False}
 
     # أسماء لاتينية → عربي (اسم المستخدم نفسه الأول)
     def _name_sub(match: re.Match) -> str:
@@ -2666,6 +2744,14 @@ def clean_reply(body: str, user_name: str | None = None,
 
         out = re.sub(r"(?<!\w)يا\s+([^\s،,.!؟?]+)", _fix, out)
 
+    # نداء الاسم في أول الرد بيتشال (البرومبت بيمنعه، وده الحزام)
+    name_opener = False
+    if user_name:
+        out, name_opener = _strip_name_opener(out, user_name)
+        if name_opener:
+            removed = True
+            reasons.append("name")
+
     # كلمة معلّقة في الآخر: «... حقك عليا, قول»
     for _ in range(3):
         out = out.strip().strip('"\'«»,:;').strip()
@@ -2679,13 +2765,14 @@ def clean_reply(body: str, user_name: str | None = None,
 
     # أهم سبب أول: لو الرد اتفضّى عشان كان قايمة، الإصلاح غير لو كان مكان فاضي
     reason = ""
-    for candidate in ("bullets", "placeholder", "latin", "foreign"):
+    for candidate in ("bullets", "placeholder", "latin", "foreign", "name"):
         if candidate in reasons:
             reason = candidate
             break
     if not out and removed and not reason:
         reason = "placeholder"
-    return out, {"removed": removed, "mostly_latin": _latin_heavy(out), "reason": reason}
+    return out, {"removed": removed, "mostly_latin": _latin_heavy(out), "reason": reason,
+                 "name_opener": locals().get("name_opener", False)}
 
 
 # الهزار والكلام الغريب بس هو اللي بيروح للموديل الأقوى.
@@ -4723,6 +4810,12 @@ async def _answer(update: Update, context: ContextTypes.DEFAULT_TYPE, system: st
             await _send(message, limits.LIMIT_LINE.format(used=used_now, limit=cap))
             return None
 
+    # ميزانية زمنية للرد كله: محدش يستنى دقايق في شات
+    turn_started = time.monotonic()
+
+    def remaining() -> float:
+        return ANSWER_TOTAL_BUDGET - (time.monotonic() - turn_started)
+
     # «بيكتب…» بيتبعت فورًا وبالتوازي، مش قبل ولا بعد الرد
     typing_task = asyncio.ensure_future(_typing(context, message.chat_id))
     if attachments:
@@ -4769,10 +4862,12 @@ async def _answer(update: Update, context: ContextTypes.DEFAULT_TYPE, system: st
             await live.update(partial)
 
     async def _chat_call():
-        return await chat(settings, system, convo, prompt,
-                          attachments=attachments, max_tokens=max_tokens, deliberate=deliberate,
-                          on_delta=_on_delta if live is not None else None,
-                          profile=model_profile)
+        return await asyncio.wait_for(
+            chat(settings, system, convo, prompt,
+                 attachments=attachments, max_tokens=max_tokens, deliberate=deliberate,
+                 on_delta=_on_delta if live is not None else None,
+                 profile=model_profile),
+            timeout=max(3.0, min(ANSWER_CALL_TIMEOUT, remaining())))
 
     try:
         try:
@@ -4788,6 +4883,10 @@ async def _answer(update: Update, context: ContextTypes.DEFAULT_TYPE, system: st
     except Blocked:
         await _send(message, "الخدمة مقدرتش تعالج المحتوى ده. لو ينفع، جرّب مثال تاني من غير بيانات شخصية.")
         return None
+    except asyncio.TimeoutError:
+        log.warning("SANAD_REPLY timeout budget=%.0fs mode=%s", ANSWER_TOTAL_BUDGET, mode)
+        await _send(message, "الرد اتأخر عندي أكتر من اللازم. جرّب تبعتها تاني، أو قسّمها.")
+        return None
     except (LLMError, httpx.HTTPError):
         log.warning("SANAD provider_unavailable mode=%s", mode)
         retry = {"voice": "جرّب فويس تاني أو اكتب سؤالك.", "photo": "جرّب تبعتها تاني أو اكتبلي الجزء اللي محتاج شرحه.", "file": "جرّب الملف تاني أو ابعت الجزء اللي محتاجه."}
@@ -4801,16 +4900,19 @@ async def _answer(update: Update, context: ContextTypes.DEFAULT_TYPE, system: st
                                    latin_ok=latin_ok, keep_lists=keep_lists)
         if _clean["removed"]:
             log.warning("SANAD_REPLY cleaned u=%s", uid_tag(user.id))
+        if _clean.get("name_opener"):
+            _guard_log("name_opener", user.id, reply, raw_reply)
         if _clean["mostly_latin"] and mode == "chat" and not latin_ok:
             # الرد طلع إنجليزي واللي بيكلمه كتب عربي: محاولة واحدة تانية بالعربي
             log.warning("SANAD_REPLY latin_leak u=%s", uid_tag(user.id))
             _guard_log("latin_leak", user.id, reply, raw_reply)
             try:
-                retry = await chat(settings, system, convo,
+                retry = await asyncio.wait_for(chat(settings, system, convo,
                                    prompt + "\n\n(اكتب الرد بالعربي المصري بس،"
                                             " من غير أي كلمة أو جملة إنجليزية.)",
                                    attachments=attachments, max_tokens=max_tokens,
-                                   deliberate=deliberate, profile=model_profile)
+                                   deliberate=deliberate, profile=model_profile),
+                    timeout=max(3.0, min(ANSWER_RETRY_TIMEOUT, remaining())))
                 retry_body = _plain(retry.text)
                 retry_body, _retry_clean = clean_reply(
                     retry_body, getattr(user, "first_name", None), prompt,
@@ -4831,11 +4933,12 @@ async def _answer(update: Update, context: ContextTypes.DEFAULT_TYPE, system: st
             log.warning("SANAD_REPLY prompt_echo u=%s", uid_tag(user.id))
             _guard_log("prompt_echo", user.id, reply, raw_reply)
             try:
-                fixed = await chat(settings, system, convo,
+                fixed = await asyncio.wait_for(chat(settings, system, convo,
                                    prompt + "\n\n(ردّك يكون كلام ليه هو، من غير أي جملة"
                                             " من التعليمات اللي فوق.)",
                                    attachments=attachments, max_tokens=min(max_tokens, 400),
-                                   deliberate=deliberate, profile=model_profile)
+                                   deliberate=deliberate, profile=model_profile),
+                    timeout=max(3.0, min(ANSWER_RETRY_TIMEOUT, remaining())))
                 fixed_body, fixed_clean = clean_reply(
                     _plain(fixed.text), getattr(user, "first_name", None), prompt,
                     latin_ok=latin_ok, keep_lists=keep_lists)
@@ -4856,11 +4959,12 @@ async def _answer(update: Update, context: ContextTypes.DEFAULT_TYPE, system: st
             log.warning("SANAD_REPLY list_leak u=%s", uid_tag(user.id))
             _guard_log("list_leak", user.id, reply, raw_reply)
             try:
-                again = await chat(settings, system, convo,
+                again = await asyncio.wait_for(chat(settings, system, convo,
                                    prompt + "\n\n(رد بجملة أو جملتين بالعامية المصرية، دافئ،"
                                             " من غير أي قايمة أو عنوان أو نقاط.)",
                                    attachments=attachments, max_tokens=min(max_tokens, 300),
-                                   deliberate=False, profile=model_profile)
+                                   deliberate=False, profile=model_profile),
+                    timeout=max(3.0, min(ANSWER_RETRY_TIMEOUT, remaining())))
                 again_body, again_clean = clean_reply(
                     _plain(again.text), getattr(user, "first_name", None), prompt,
                     keep_lists=keep_lists)

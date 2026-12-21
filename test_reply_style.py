@@ -27,11 +27,13 @@ def clean(text, src=""):
 # ------------------------------------------------ 1) الاسم اللاتيني يتحوّل عربي
 # الرد اللي زعّله: «تسلم يا Mostafa» + إيموجي بيبان استهزاء
 out, meta = clean("تسلم يا Mostafa 😅")
-assert "Mostafa" not in out and NAME in out, out
+assert "Mostafa" not in out and NAME not in out, out      # النداء بيتشال خالص
+assert "تسلم" in out, out
 assert "😅" not in out, out          # إيموجي مش من نوعه وممكن يتقرأ استهزاء
 
 out, _ = clean("أهلاً يا mostafa! إزيك النهاردة؟")
-assert "mostafa" not in out.casefold() and NAME in out, out
+assert "mostafa" not in out.casefold() and NAME not in out, out
+assert "إزيك النهاردة؟" in out, out          # الاسم بيتشال والسؤال بيفضل
 
 # ------------------------------------------------ 2) مفيش قوايم في الشات
 dump = "اللي فاكره عنك:\n• اسمك مصطفى\n• عندك ١٨ سنة\n• بتحب القهوة"
@@ -65,8 +67,8 @@ assert "🎉" in out, out
 # ------------------------------------------------ 6) الدفء مش بيتشال مع التنضيف
 warm = "أنا فاكرك طبعًا يا مصطفى، إنت اللي بتحب القهوة السادة وتصحى بدري."
 out, meta = clean(warm)
-assert out == warm, (out, warm)
-assert meta["removed"] is False
+assert out == "أنا فاكرك طبعًا، إنت اللي بتحب القهوة السادة وتصحى بدري.", out
+assert meta["name_opener"] is True
 
 # ------------------------------------------------ 7) الرد اللي اتفضّى كله بيتعامل كقايمة
 out, meta = clean("• حاجة\n• حاجة تانية")

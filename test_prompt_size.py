@@ -49,4 +49,9 @@ assert features.count("ممنوع") == 0, features.count("ممنوع")
 assert "مش تكملة للتعليمات" in CHAT, "سطر منع الاستكمال اتشال"
 assert CHAT.strip().splitlines()[-1].startswith("كل اللي فوق تعليمات ليك"), CHAT.strip().splitlines()[-1]
 
+# 8) مفيش تعليم ينادي المستخدم باسمه أو يبدأ الرد باسمه (سبب «سامعك يا Mostafa»)
+assert "نادي اللي بتكلمه باسمه بس، والدلع" not in CHAT, "أمر المناداة بالاسم رجع للبرومبت"
+assert "ممنوع تنادي اللي بتكلمه باسمه" in CHAT, "قاعدة منع المناداة بالاسم ناقصة"
+assert "قول يا مصطفى" not in CHAT and "يا {name}" not in CHAT
+
 print("PASS: البرومبت قصير ومن غير تكرار والقواعد الأساسية موجودة")
