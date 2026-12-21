@@ -2438,6 +2438,26 @@ _PROMPT_MARKERS = ("إلا لو المستخدم زعلان", "قواعد صار
                    "ممنوع 🤔", "اللي بتكلمه باسمه", "أسلوب الرد المفضّل")
 
 
+# تسجيل الحارس: اسم الحارس، مين، أنهي موديل، وأول ٣٠٠ حرف من رد الموديل الخام.
+# بيتقفل بـ SANAD_GUARD_LOG=0، ومش بيسجّل الرد كامل أبدًا.
+GUARD_LOG_LIMIT = 300
+
+
+def _guard_log_on() -> bool:
+    return (os.getenv("SANAD_GUARD_LOG", "1") or "1").strip() not in ("0", "false", "off", "")
+
+
+def _guard_log(guard: str, user_id: int, reply, raw: str) -> None:
+    """يسجّل إن الحارس اشتغل + النص الخام المقطوع، عشان نعرف الموديل عمل إيه."""
+    if not _guard_log_on():
+        return
+    model = getattr(reply, "model", "") or ""
+    provider = getattr(reply, "provider", "") or ""
+    snippet = " ".join((raw or "").split())[:GUARD_LOG_LIMIT]
+    log.warning("SANAD_GUARD guard=%s u=%s model=%s provider=%s chars=%s raw=%r",
+                guard, uid_tag(user_id), model, provider, len(raw or ""), snippet)
+
+
 def _prompt_echo(body: str, system: str) -> bool:
     """هل الرد فيه جملة من تعليمات النظام؟ (حرفيًا أو من العلامات المعروفة)"""
     text = (body or "").strip()
@@ -4689,6 +4709,7 @@ async def _answer(update: Update, context: ContextTypes.DEFAULT_TYPE, system: st
         return None
 
     try:
+        raw_reply = reply.text or ""      # الخام قبل أي تنضيف — للتسجيل بس
         body = _voice_text(reply.text, want_transcript=_wants_transcript(prompt)) if mode == "voice" else _plain(reply.text)
         body, _clean = clean_reply(body, getattr(user, "first_name", None), prompt,
                                    latin_ok=latin_ok)
@@ -4697,6 +4718,7 @@ async def _answer(update: Update, context: ContextTypes.DEFAULT_TYPE, system: st
         if _clean["mostly_latin"] and mode == "chat" and not latin_ok:
             # الرد طلع إنجليزي واللي بيكلمه كتب عربي: محاولة واحدة تانية بالعربي
             log.warning("SANAD_REPLY latin_leak u=%s", uid_tag(user.id))
+            _guard_log("latin_leak", user.id, reply, raw_reply)
             try:
                 retry = await chat(settings, system, convo,
                                    prompt + "\n\n(اكتب الرد بالعربي المصري بس،"
@@ -4716,6 +4738,7 @@ async def _answer(update: Update, context: ContextTypes.DEFAULT_TYPE, system: st
         if _echoed:
             # الرد كان فيه كلام من التعليمات: محاولة واحدة تانية بكلامه هو
             log.warning("SANAD_REPLY prompt_echo u=%s", uid_tag(user.id))
+            _guard_log("prompt_echo", user.id, reply, raw_reply)
             try:
                 fixed = await chat(settings, system, convo,
                                    prompt + "\n\n(ردّك يكون كلام ليه هو، من غير أي جملة"
@@ -4737,6 +4760,7 @@ async def _answer(update: Update, context: ContextTypes.DEFAULT_TYPE, system: st
                 and mode == "chat" and not latin_ok):
             # الموديل رد بقايمة أو نص اتفضّى: محاولة واحدة تانية بجملة واحدة دافئة
             log.warning("SANAD_REPLY list_leak u=%s", uid_tag(user.id))
+            _guard_log("list_leak", user.id, reply, raw_reply)
             try:
                 again = await chat(settings, system, convo,
                                    prompt + "\n\n(رد بجملة أو جملتين بالعامية المصرية، دافئ،"
