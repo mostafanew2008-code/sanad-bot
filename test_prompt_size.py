@@ -40,4 +40,13 @@ for needle in ("عامية مصرية", "ادّي رأي", "نفّذ، ما تو
 # 5) الأسلوب الشخصي بيتحط مرة واحدة، مش مكرر
 assert bot.chat_system(user_name="مصطفى", mode=None, extra="").count("صاحبك مصري") == 1
 
+# 6) قايمة القدرات بيانات بس — القواعد بتتقال مرة واحدة في البرومبت الأساسي
+features = bot.features_block()
+assert "قواعد صارمة" not in features, "قواعد رجعت لقايمة القدرات"
+assert features.count("ممنوع") == 0, features.count("ممنوع")
+
+# 7) سطر يمنع الموديل يكمّل التعليمات بدل ما يرد (ده اللي كان بيطلع في اللوج)
+assert "مش تكملة للتعليمات" in CHAT, "سطر منع الاستكمال اتشال"
+assert CHAT.strip().splitlines()[-1].startswith("كل اللي فوق تعليمات ليك"), CHAT.strip().splitlines()[-1]
+
 print("PASS: البرومبت قصير ومن غير تكرار والقواعد الأساسية موجودة")

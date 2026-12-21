@@ -352,6 +352,7 @@ CHAT_SYSTEM = """انت «سند»، مساعد على تيليجرام، صاح
 - ممنوع تطلب بيانات قبل ما تحاول تنفّذ.
 - ممنوع تدّعي فعل حصل وانت ما عملتهوش، وممنوع توعد بحاجة مش هتعملها أو بقدرة مش موجودة.
 - متعرّفش نفسك من نفسك، ومتفترضش إن المستخدم بعت حاجة إلا لو مبعوتة فعلًا في الرسالة.
+- لو سأل «بتعمل إيه» أو «مميزاتك»: ارد من قايمة القدرات اللي تحت، كل ميزة سطر، ومتقولش قدرة مش موجودة.
 
 الصدق:
 - ممنوع تخترع حاجة عن المستخدم أو رقم أو موقف. لو مش عارف: «معرفش» أو سؤال واحد.
@@ -435,6 +436,9 @@ def chat_system(today: str | None = None, user_name: str | None = None, mode: st
     user_line = f"اسم اللي بتكلمه: {user_name}." if user_name else ""
     text = CHAT_SYSTEM.format(today=today or today_ar(), user_line=user_line).strip()
     text += features_block()
+    # آخر حاجة الموديل بيقراها: التعليمات دي ليه، والرد رد على المستخدم مش تكملة ليها
+    text += ("\n\nكل اللي فوق تعليمات ليك انت. ردّك يكون رد على رسالة المستخدم،"
+             " مش تكملة للتعليمات، وممنوع تكتب أي جملة منها في الرد.")
     if mode in _PERSONAS:
         text += "\nأسلوب الرد المفضّل: " + _PERSONAS[mode][1]
     if extra:
@@ -11873,13 +11877,7 @@ def features_block() -> str:
     newest = RELEASES[0]
     lines = ["", "قدرات سند الحقيقية (آخر تحديث %s):" % newest[0]]
     lines += ["- " + item for item in newest[1]]
-    lines += [
-        "- قواعد صارمة: لو حد سأل «إيه الجديد» أو «بتعمل إيه» أو «مميزاتك»، ارد بقايمة من اللي فوق "
-        "بأحدث حاجة الأول، كل ميزة سطر، من غير كلام عام.",
-        "- ممنوع تقول إنك بتجرب أداة أو نسخة تجريبية أو إن ناس بتطورها معاه.",
-        "- ممنوع تخترع قدرة مش في القايمة. لو الطلب مش موجود، قول «مش موجودة في سند دلوقتي» في سطر، "
-        "وبعدها أقرب حاجة موجودة.",
-    ]
+
     return "\n".join(lines)
 
 
@@ -13427,6 +13425,8 @@ LESSON_MAX_SECTIONS = 6
 LESSON_SECTION_CHARS = 1800
 LESSON_SUMMARY_CHARS = 6000
 LESSON_OCR_MAX_PAGES = 8
+LESSON_SECTION_TRIES = 3          # محاولات لكل قسم قبل ما نعلن إنه ناقص
+LESSON_SECTION_BACKOFF = 0.8      # ثانية، بتزيد مع كل محاولة
 
 LESSON_SUMMARY_SYSTEM = """انت بتلخّص ملازم دراسية مصرية لطالب.
 اكتب ملخص قصير بعربي بسيط مفهوم (مش فصحى ثقيلة): أهم ٥-٧ سطور بس.
@@ -13536,20 +13536,50 @@ async def _lesson_pack(update: Update, context: ContextTypes.DEFAULT_TYPE, text:
     if summary:
         await _send(message, "الملخص:\n" + _study_trim(summary, 2500))
 
+    # الأقسام بتتبعت مع بعض (٣ في نفس الوقت) — أسرع بكتير من واحدة ورا التانية
+    gate = asyncio.Semaphore(3)
+    parts: list[str] = [""] * len(sections)
+    failed: list[int] = []
+    sent_indexes: set[int] = set()
+
+    async def one(index: int, section: str) -> int:
+        async with gate:
+            last_error = ""
+            for attempt in range(LESSON_SECTION_TRIES):
+                if attempt:
+                    await asyncio.sleep(LESSON_SECTION_BACKOFF * attempt)
+                try:
+                    reply = await chat(settings, LESSON_SECTION_SYSTEM, [],
+                                       f"القسم {index} من الملزمة:\n{section}",
+                                       max_tokens=700, profile="smart")
+                    text_part = _strip_prompt_echo(_plain(reply.text), LESSON_SECTION_SYSTEM)[0]
+                except Exception as exc:  # noqa: BLE001
+                    last_error = type(exc).__name__
+                    log.warning("SANAD_STUDY section_retry n=%s attempt=%s err=%s",
+                                index, attempt + 1, last_error)
+                    continue
+                if text_part.strip():
+                    parts[index - 1] = text_part.strip()
+                    return index
+                last_error = "empty"
+            failed.append(index)
+            log.warning("SANAD_STUDY section_failed n=%s err=%s", index, last_error)
+            return 0
+
+    # كل قسم بيتبعت أول ما يخلص (مش بعد ما كلهم يخلصوا) — الإحساس بالسرعة أهم من الترتيب
     made = 0
-    for index, section in enumerate(sections, 1):
-        try:
-            reply = await chat(settings, LESSON_SECTION_SYSTEM, [],
-                               f"القسم {index} من الملزمة:\n{section}",
-                               max_tokens=700, profile="smart")
-            part = _strip_prompt_echo(_plain(reply.text), LESSON_SECTION_SYSTEM)[0]
-        except Exception as exc:  # noqa: BLE001
-            log.warning("SANAD_STUDY section_failed n=%s err=%s", index, type(exc).__name__)
+    tasks = [asyncio.ensure_future(one(i, sec)) for i, sec in enumerate(sections, 1)]
+    for finished in asyncio.as_completed(tasks):
+        index = await finished
+        if not index:
             continue
-        if not part:
-            continue
-        await _send(message, f"القسم {_ar_num(index)}:\n" + _study_trim(part))
+        await _send(message, f"القسم {_ar_num(index)}:\n" + _study_trim(parts[index - 1]))
         made += 1
+    if failed:
+        # مفيش قسم ناقص بيتحسب، والطالب بيتقاله بالظبط إيه اللي مطلعش
+        missing = "، ".join(_ar_num(n) for n in sorted(failed))
+        await _send(message, f"القسم {missing} مطلعش من الملف (خدمة الموديل رفضت أو ردها فاضي). "
+                             "مش هحسبه ضمن اللي طلع. جرّب تبعت الملف تاني، أو ابعت الجزء ده لوحده.")
     if not summary and not made:
         await _send(message, "مقدرتش أطلع الملخص دلوقتي. جرّب تبعتها تاني بعد شوية.")
         return True
@@ -13559,9 +13589,14 @@ async def _lesson_pack(update: Update, context: ContextTypes.DEFAULT_TYPE, text:
     made_cards = await review_make_cards(update, context, user.id, pack_id, text)
     tail = (f"وعملتلك {_ar_num(made_cards)} كروت مراجعة، اكتب /review تبدأ بيها."
             if made_cards else "اكتب /lesson تشوف اللي عندك.")
-    await _send(message, f"حفظت الملزمة (#{pack_id}). " + tail)
-    log.info("SANAD_STUDY pack=%s sections=%s made=%s chars=%s",
-             pack_id, len(sections), made, len(text))
+    if failed:
+        head_line = (f"حفظت الملزمة (#{pack_id}) — {_ar_num(made)} من "
+                     f"{_ar_num(len(sections))} أقسام.")
+    else:
+        head_line = f"حفظت الملزمة (#{pack_id}) بكل أقسامها."
+    await _send(message, head_line + " " + tail)
+    log.info("SANAD_STUDY pack=%s sections=%s made=%s failed=%s chars=%s",
+             pack_id, len(sections), made, len(failed), len(text))
     return True
 
 
