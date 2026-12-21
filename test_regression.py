@@ -84,8 +84,11 @@ async def main():
         assert any(k == "sendMessage" for k, _d, _t in ev), ev
         ev,tt=await run(photo='photo-fixture',uid=102); assert ev, ev
         if label=='staged':
-            for url,needle in [('https://vm.tiktok.com/ZABC/?tracking=x','https://vm.tiktok.com/ZABC'),('instagram.com/reel/Ab_1/?igsh=ABC','https://www.instagram.com/reel/Ab_1'),('https://m.facebook.com/watch/?v=123&mibextid=ABC','https://www.facebook.com/watch?v=123'),('https://fb.watch/Ab1/?a=1','https://fb.watch/Ab1')]:
-                ev,tt=await run(text=url); out=replies(ev); assert len(out)==1 and 'عايز إيه' in out[0][1] and 'tracking=x' not in out[0][1] and 'igsh=ABC' not in out[0][1] and 'mibextid=ABC' not in out[0][1]; print('social first useful/total',out[0][2],tt)
+            for url,needle in [('https://vm.tiktok.com/ZABC/?tracking=x','https://vm.tiktok.com/ZABC'),('https://m.facebook.com/watch/?v=123&mibextid=ABC','https://www.facebook.com/watch?v=123'),('https://fb.watch/Ab1/?a=1','https://fb.watch/Ab1')]:
+                ev,tt=await run(text=url); out=replies(ev); assert len(out)==1 and 'عايز إيه' in out[0][1] and 'tracking=x' not in out[0][1] and 'mibextid=ABC' not in out[0][1]; print('social first useful/total',out[0][2],tt)
+            # إنستجرام بيرفض التنزيل من غير حساب: سطر واحد واضح بدل منيو أزرارها هتفشل
+            ev,_=await run(text='instagram.com/reel/Ab_1/?igsh=ABC'); out=replies(ev)
+            assert len(out)==1 and 'إنستجرام' in out[0][1] and 'igsh=ABC' not in out[0][1], out
             for url in ('https://facebook.com.evil.test/reel/1','https://www.facebook.com@evil.test/reel/1','https://www.instagram.com:99/reel/a','https://www.tiktok.com/login?redirect_url=x'):
                 assert m._discovery_link(url) is None
                 ev,_=await run(text=url); assert len(replies(ev))==1 and 'مش هفتح' in replies(ev)[0][1]

@@ -197,6 +197,10 @@ class Settings:
     cooldown_seconds: int
     max_input_chars: int
     max_file_mb: int
+    image_pdf_max_pages: int
+    image_pdf_debounce_ms: int
+    image_pdf_max_mb: int
+    exam_ttl_hours: int
     max_voice_seconds: int
 
     # --- مميزات ---
@@ -275,6 +279,10 @@ def load() -> Settings:
         # ١٤ ميجا هي سقف الحمولة اللي بتتبعت للموديل كـinline data؛
         # الفحصين (المرفق والحمولة) بيستخدموا نفس الرقم عشان الرسالة تبقى واحدة.
         max_file_mb=_int("MAX_FILE_MB", 18),
+        image_pdf_max_pages=_int("IMAGE_PDF_MAX_PAGES", IMAGE_PDF_MAX_PAGES),
+        image_pdf_debounce_ms=_int("IMAGE_PDF_DEBOUNCE_MS", 2000),
+        image_pdf_max_mb=_int("IMAGE_PDF_MAX_MB", 30),
+        exam_ttl_hours=_int("EXAM_TTL_HOURS", 24),
         max_voice_seconds=max(1, min(60, _int("MAX_VOICE_SECONDS", 60))),
         enable_search=_bool("ENABLE_SEARCH", True),
         enable_video=_bool("ENABLE_VIDEO", False),
@@ -312,6 +320,16 @@ def today_ar() -> str:
 
 
 CHAT_SYSTEM = """انت «سند»، مساعد على تيليجرام. صاحبك مصري.
+
+قواعد صارمة للرد (أي واحدة تتكسر = رد غلط):
+- جاوب على اللي اتطلب بس. ممنوع تقترح خطة نشر أو تسويق أو «انشر ده النهاردة» أو أي خطوة زيادة من نفسك.
+- ممنوع أي مكان فاضي أو بلاسهولدر زي [رابط الدعوة هنا] أو [اسم] أو <link>. لو مش معاك الرابط أو المعلومة، قول إنك مش معاك بدل ما تحط مكان فاضي.
+- نادي اللي بتكلمه باسمه اللي فوق بس. ممنوع تناديه بأي اسم تاني، وممنوع تفتكر اسم حد تاني من كلام قديم.
+- متعرّفش نفسك من نفسك ولا تقول «صاحبك اللي في جيبك» أو أي وصف دعائي من غير ما يتطلب.
+- في الشات العادي: جملة أو جملتين، بنفس دفء اللي قدامك. لو قال حاجة حلوة، رد بحاجة حلوة محددة عنه، مش «تسلم» وخلاص.
+- ممنوع قوايم ولا عناوين ولا «اللي فاكره عنك» ولا تقتبس كلامه في الشات. لو سأل «فاكرني؟» أو «انت مش فاكر اسمي؟» رد رد إنساني زي «لا فاكرك طبعًا يا مصطفى».
+- الإيموجي: واحدة على الأكثر، ولو هو بدأ، ومن نفس نوعه. ممنوع 🤔 أو أي إيموجي ممكن يتقرأ استهزاء أو برود.
+- لو اللي بتكلمه بيهزر أو بيداعبك (زي «روح نام يا سند»)، ردّ قصير بنفس الروح، مفهوم، وله علاقة باللي قاله. ممنوع جملة جاهزة أو حكمة أو مثل أو رد مش له علاقة بالكلام. لو الهزار مش مفهوم، قول «مش فاهمها» واسأله يقصد إيه.
 
 - اتكلم عامية مصرية بس، زي الصاحب. ممنوع فصحى رسمية وممنوع أسلوب روبوت.
 - اللغة = لغة اللي بيكلمك: لو كتب إنجليزي رد إنجليزي بنفس القصر والوضوح (مش ترجمة حرفية للعامية)، ولو كتب عربي رد عامية مصرية. ممنوع تخلط لغتين في نفس الرد، وممنوع ترد عربي على حد كتب إنجليزي.
@@ -825,6 +843,49 @@ def init(data_dir: str) -> None:
             );
 
             -- الانضمام بالدعوات: الكود بيتحفظ hash بس، مفيش كود صريح في القاعدة
+            -- كاشير بسيط: منتجات، وكل بيعة تتسجل بجنيه صحيح (قروش)
+            CREATE TABLE IF NOT EXISTS pos_items (
+                id         INTEGER PRIMARY KEY AUTOINCREMENT,
+                owner_id   INTEGER NOT NULL,
+                name       TEXT NOT NULL,
+                price_q    INTEGER NOT NULL,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS pos_sales (
+                id         INTEGER PRIMARY KEY AUTOINCREMENT,
+                owner_id   INTEGER NOT NULL,
+                item_id    INTEGER,
+                name       TEXT NOT NULL,
+                qty        INTEGER NOT NULL,
+                price_q    INTEGER NOT NULL,
+                total_q    INTEGER NOT NULL,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_pos_sales_owner ON pos_sales(owner_id, created_at);
+            CREATE INDEX IF NOT EXISTS idx_pos_items_owner ON pos_items(owner_id, name);
+
+            -- امتحانات: المدرس بيعملها، والطلبة بيجاوبوا من لينك مؤقت
+            CREATE TABLE IF NOT EXISTS exams (
+                id         INTEGER PRIMARY KEY AUTOINCREMENT,
+                owner_id   INTEGER NOT NULL,
+                title      TEXT NOT NULL,
+                questions  TEXT NOT NULL,
+                token_hash TEXT,
+                created_at TEXT NOT NULL,
+                closes_at  TEXT,
+                closed     INTEGER NOT NULL DEFAULT 0
+            );
+
+            CREATE TABLE IF NOT EXISTS exam_attempts (
+                id           INTEGER PRIMARY KEY AUTOINCREMENT,
+                exam_id      INTEGER NOT NULL,
+                student_key  TEXT NOT NULL,
+                answers      TEXT NOT NULL,
+                submitted_at TEXT NOT NULL
+            );
+
             CREATE TABLE IF NOT EXISTS invites (
                 id         INTEGER PRIMARY KEY AUTOINCREMENT,
                 code_hash  TEXT NOT NULL UNIQUE,
@@ -2355,12 +2416,159 @@ def model_plan(settings: Settings, profile: str = "auto") -> tuple[str, ...]:
     return chain
 
 
+_PLACEHOLDER_RE = re.compile(
+    r"\[[^\]\n]*(?:هنا|رابط|لينك|ضع|حط|اسم|رقم)[^\]\n]*\]"
+    r"|<[^>\n]*(?:link|url|رابط)[^>\n]*>"
+    r"|\{\{[^}\n]*\}\}"
+    r"|\b(?:INSERT|YOUR_LINK|XXX+)\b", re.IGNORECASE)
+
+
+# أسماء لاتينية شائعة → عربي، عشان الرد العربي ما يبقاش فيه اسم بحروف إنجليزية
+_LATIN_NAMES = {
+    "mostafa": "مصطفى", "mustafa": "مصطفى", "mohamed": "محمد", "mohammed": "محمد",
+    "muhammad": "محمد", "ahmed": "أحمد", "ahmad": "أحمد", "ali": "علي", "omar": "عمر",
+    "hassan": "حسن", "hussein": "حسين", "khaled": "خالد", "youssef": "يوسف",
+    "yousef": "يوسف", "yusuf": "يوسف", "ibrahim": "إبراهيم", "mahmoud": "محمود",
+    "sara": "سارة", "sarah": "سارة", "mariam": "مريم", "maryam": "مريم", "nour": "نور",
+    "salma": "سلمى", "mona": "منى", "amr": "عمرو", "tarek": "طارق", "karim": "كريم",
+    "hala": "هالة", "yara": "يارا", "nada": "ندى", "menna": "منة",
+}
+
+# 😅 اتشالت: مصطفى قراها استهزاء في رد «تسلم يا Mostafa» (سكرين شوت 21 ديسمبر).
+_EMOJI_OK = set("🤍🙏✅📄⏰🎉")
+_EMOJI_RE = re.compile("[" + "".join(
+    [chr(cp) for cp in range(0x1F300, 0x1FAFF)] + ["\u2600-\u27BF", "\u2B00-\u2BFF",
+                                                   "\uFE0F", "\u200D"]) + "]")
+_LATIN_WORD_RE = re.compile(r"[A-Za-z][A-Za-z'’\-]*")
+_ARABIC_RE = re.compile(r"[\u0600-\u06ff]")
+_DANGLING = ("و", "أو", "في", "على", "من", "إلى", "الى", "إن", "ان", "لو", "بس", "كمان",
+             "قول", "يعني", "زي", "مع", "عن", "ده", "دي")
+
+
+def _latin_heavy(text: str) -> bool:
+    letters = [ch for ch in text if ch.isalpha()]
+    if not letters:
+        return False
+    latin = sum(1 for ch in letters if ch.isascii())
+    return latin / len(letters) >= 0.5
+
+
+def clean_reply(body: str, user_name: str | None = None,
+                source_text: str = "") -> tuple[str, dict]:
+    """ينضّف الرد: بلاسهولدر، إنجليزي مسرّب، اسم لاتيني، إيموجي غريب، وكلمة معلّقة.
+
+    بيرجع (النص، {"removed": bool, "mostly_latin": bool}).
+    """
+    removed = False
+    reasons: list[str] = []
+    user_arabic = bool(_ARABIC_RE.search(source_text or ""))
+    asked_for_list = bool(re.search(r"(قايمة|قائمة|لستة|نقط|خطوات|list|steps)", source_text or "", re.I))
+    out_lines: list[str] = []
+    for line in (body or "").split("\n"):
+        if _PLACEHOLDER_RE.search(line):
+            removed = True
+            reasons.append("placeholder")
+            continue
+        # في الشات العادي: مفيش قوايم ولا عناوين، إلا لو هو طلبها
+        if not asked_for_list and re.match(r"^\s*(?:[•\-*]|\d+\s*[.)]|[١-٩]\s*[.)])\s+", line):
+            removed = True
+            reasons.append("bullets")
+            continue
+        if not asked_for_list and re.match(r"^\s*اللي فاكره عنك\s*:?\s*$", line):
+            removed = True
+            reasons.append("bullets")
+            continue
+        if user_arabic and _LATIN_WORD_RE.search(line):
+            sentences = re.split(r"(?<=[.!?؟])\s+", line)
+            kept = []
+            for sentence in sentences:
+                latin_words = _LATIN_WORD_RE.findall(sentence)
+                if len(latin_words) >= 3 and not _ARABIC_RE.search(sentence):
+                    removed = True
+                    continue
+                kept.append(sentence)
+            line = " ".join(kept)
+            if not line.strip():
+                removed = True
+                continue
+        out_lines.append(line)
+    out = "\n".join(out_lines).strip()
+
+    # أسماء لاتينية → عربي (اسم المستخدم نفسه الأول)
+    def _name_sub(match: re.Match) -> str:
+        token = match.group(0)
+        low = token.casefold()
+        if user_name and _ARABIC_RE.search(user_name) and low in _LATIN_NAMES and \
+                _LATIN_NAMES[low] == user_name:
+            return user_name
+        return _LATIN_NAMES.get(low, token)
+
+    out = _LATIN_WORD_RE.sub(_name_sub, out)
+
+    # إيموجي برة القايمة المسموحة
+    def _emoji_sub(match: re.Match) -> str:
+        return match.group(0) if match.group(0) in _EMOJI_OK else ""
+
+    out = _EMOJI_RE.sub(_emoji_sub, out)
+
+    if user_name:
+        want = _flat(user_name)
+
+        def _fix(match: re.Match) -> str:
+            name = match.group(1).strip(" ،,.!؟?")
+            return match.group(0) if _flat(name) == want else f"يا {user_name}"
+
+        out = re.sub(r"(?<!\w)يا\s+([^\s،,.!؟?]+)", _fix, out)
+
+    # كلمة معلّقة في الآخر: «... حقك عليا, قول»
+    for _ in range(3):
+        out = out.strip().strip('"\'«»,:;').strip()
+        parts = out.split()
+        if len(parts) > 1 and parts[-1].strip(",.!؟?،") in _DANGLING:
+            out = " ".join(parts[:-1])
+            removed = True
+            continue
+        break
+    out = re.sub(r"\s{2,}", " ", out).strip()
+
+    # أهم سبب أول: لو الرد اتفضّى عشان كان قايمة، الإصلاح غير لو كان مكان فاضي
+    reason = ""
+    for candidate in ("bullets", "placeholder", "latin"):
+        if candidate in reasons:
+            reason = candidate
+            break
+    if not out and removed and not reason:
+        reason = "placeholder"
+    return out, {"removed": removed, "mostly_latin": _latin_heavy(out), "reason": reason}
+
+
+# الهزار والكلام الغريب بس هو اللي بيروح للموديل الأقوى.
+# التحية العادية («ازيك»، «صباح الخير») تفضل على السريع زي ما اتطلب.
+_CASUAL_WORDS = ("روح نام", "نام يا", "انت غبي", "انت عبيط", "بتهزر", "نكتة", "ضحكتني",
+                 "بحبك", "وحشتني", "كسلان", "زهقت", "مش قادر", "انت مين", "بتعمل ايه",
+                 "قولي حاجة", "هزر معايا", "ضحكني", "عبيط", "مجنون",
+                 "فخور بيك", "حبيبي", "حبيبتي", "يا صاحبي", "ربنا يخليك", "❤️", "🥺")
+
+
+def _casual_chat(text: str) -> bool:
+    """كلام هزار/دردشة — محتاج موديل بيفهم النكتة، مش واحد بيرد بجملة جاهزة."""
+    low = (text or "").strip().casefold()
+    if not low or len(low) > 120:
+        return False
+    if any(w.casefold() in low for w in DELIVERABLE_WORDS):
+        return False
+    return any(w.casefold() in low for w in _CASUAL_WORDS)
+
+
 def chat_profile(text: str, deliberate: bool = False) -> str:
     """المهمة دي محتاجة موديل سريع ولا أقوى؟"""
     if deliberate:
         return "smart"
     text = text or ""
     if len(text) > 600 or _deep_question(text):
+        return "smart"
+    if _casual_chat(text):
+        # الدردشة والهزار أول تجربة ظهر فيها رد غلط من الموديل الصغير
         return "smart"
     if _short_chat(text):
         return "fast"
@@ -2752,15 +2960,18 @@ def format_for_model(results: list[Result]) -> str:
 
 
 def sources_line(results: list[Result]) -> str:
-    seen, parts = set(), []
+    """مصادر مرقّمة بلينكاتها — الرقم هو اللي الرد بيشاور عليه."""
+    lines, seen = [], set()
     for r in results:
-        domain = urllib.parse.urlparse(r.url).netloc.replace("www.", "")
-        if domain and domain not in seen:
-            seen.add(domain)
-            parts.append(domain)
-        if len(parts) >= 3:
+        url = (r.url or "").strip()
+        if not url or url in seen:
+            continue
+        seen.add(url)
+        title = " ".join((r.title or "").split())[:70]
+        lines.append(f"[{len(lines) + 1}] {title} — {url}")
+        if len(lines) >= 5:
             break
-    return " • ".join(parts)
+    return "\n".join(lines)
 
 # ======================================================================
 # من py
@@ -3220,6 +3431,8 @@ async def build_video(script: dict, workdir: Path,
 log = logging.getLogger("sanad.handlers")
 
 _last_seen: dict[int, float] = {}
+_last_album_start: dict[int, float] = {}
+_COOLDOWN_NOTICE_AT: dict[int, float] = {}
 _user_locks: dict[int, asyncio.Lock] = {}
 _video_lock = asyncio.Lock()
 
@@ -3578,9 +3791,33 @@ async def _gate(update: Update, context: ContextTypes.DEFAULT_TYPE, requires_mod
         )
         return False
 
+    # صور الألبوم بتوصل ورا بعضها في أقل من تانية، والكولداون كان بيرمي كل
+    # صورة بعد الأولى بصمت فالألبوم ينزل ناقص. الحل مش إلغاء الخنق: بنسمح
+    # بتكملة ألبوم بدأ خلاص، وبنخنق بداية ألبوم جديد بنفس الكولداون.
+    group_id = getattr(message, "media_group_id", None)
+    if group_id:
+        album_key = (int(getattr(update.effective_chat, "id", 0)), str(group_id))
+        if album_key in _IMAGE_PDF_ALBUMS:
+            return True
+        started = time.monotonic()
+        if started - _last_album_start.get(int(user.id), 0.0) < settings.cooldown_seconds:
+            return False
+        _last_album_start[int(user.id)] = started
+        return True
+
     now = time.monotonic()
     last = _last_seen.get(user.id, 0.0)
     if now - last < settings.cooldown_seconds:
+        # السكوت هنا كان بيبان كإن البوت وقع. بنقولها مرة واحدة في الدقيقة بس.
+        # مهم: من غير القيمة الافتراضية، أول دقيقة بعد تشغيل السيرفر كان
+        # time.monotonic صغير فالإشعار بيتكبس. الغياب = لسه مفيش إشعار.
+        _last_notice = _COOLDOWN_NOTICE_AT.get(int(user.id))
+        if _last_notice is None or now - _last_notice >= 60:
+            _COOLDOWN_NOTICE_AT[int(user.id)] = now
+            try:
+                await _send(message, "ثانية واحدة وأنا أرد 🙏")
+            except Exception as exc:  # noqa: BLE001
+                log.info("SANAD_COOLDOWN notice_failed %s", type(exc).__name__)
         return False
     _last_seen[user.id] = now
     return True
@@ -4355,7 +4592,7 @@ async def _answer(update: Update, context: ContextTypes.DEFAULT_TYPE, system: st
     short_chat = mode == "chat" and not attachments and _short_chat(prompt)
     if short_chat:
         old = []
-        max_tokens = min(max_tokens, 140)
+        max_tokens = min(max_tokens, 400)
     if profile:
         # اللي اتعلمناه عن الشخص (تصحيحات، طريقة كلام، شغل) بيتحط قبل أي رد
         system = system + mem_profile_block(profile)
@@ -4412,6 +4649,45 @@ async def _answer(update: Update, context: ContextTypes.DEFAULT_TYPE, system: st
 
     try:
         body = _voice_text(reply.text, want_transcript=_wants_transcript(prompt)) if mode == "voice" else _plain(reply.text)
+        body, _clean = clean_reply(body, getattr(user, "first_name", None), prompt)
+        if _clean["removed"]:
+            log.warning("SANAD_REPLY cleaned u=%s", uid_tag(user.id))
+        if _clean["mostly_latin"] and mode == "chat":
+            # الرد طلع إنجليزي واللي بيكلمه كتب عربي: محاولة واحدة تانية بالعربي
+            log.warning("SANAD_REPLY latin_leak u=%s", uid_tag(user.id))
+            try:
+                retry = await chat(settings, system, convo,
+                                   prompt + "\n\n(اكتب الرد بالعربي المصري بس،"
+                                            " من غير أي كلمة أو جملة إنجليزية.)",
+                                   attachments=attachments, max_tokens=max_tokens,
+                                   deliberate=deliberate, profile=model_profile)
+                retry_body = _plain(retry.text)
+                retry_body, _retry_clean = clean_reply(
+                    retry_body, getattr(user, "first_name", None), prompt)
+                if retry_body and not _retry_clean["mostly_latin"]:
+                    body, _clean = retry_body, _retry_clean
+            except Exception as exc:  # noqa: BLE001
+                log.info("SANAD_REPLY retry_failed %s", type(exc).__name__)
+        if _clean["mostly_latin"]:
+            body = "حقك عليا، مش قادر أرد على ده بالعربي دلوقتي. قولي تاني بطريقة تانية."
+        if (_clean.get("reason") == "bullets" or (not body and _clean["removed"])) and mode == "chat":
+            # الموديل رد بقايمة أو نص اتفضّى: محاولة واحدة تانية بجملة واحدة دافئة
+            log.warning("SANAD_REPLY list_leak u=%s", uid_tag(user.id))
+            try:
+                again = await chat(settings, system, convo,
+                                   prompt + "\n\n(رد بجملة أو جملتين بالعامية المصرية، دافئ،"
+                                            " من غير أي قايمة أو عنوان أو نقاط.)",
+                                   attachments=attachments, max_tokens=min(max_tokens, 300),
+                                   deliberate=False, profile=model_profile)
+                again_body, again_clean = clean_reply(
+                    _plain(again.text), getattr(user, "first_name", None), prompt)
+                if again_body and not again_clean["removed"]:
+                    body, _clean = again_body, again_clean
+            except Exception as exc:  # noqa: BLE001
+                log.info("SANAD_REPLY list_retry_failed %s", type(exc).__name__)
+        if not body or (_clean["removed"] and len(body) < 15):
+            body = ("مش هبعتلك نص فيه مكان فاضي أو رابط مش موجود. "
+                    "قولي اللي محتاجه بالظبط وأنا أعمله.")
     except (ValueError, LLMError, TypeError, AttributeError):
         await _send(message, "الرد على الفويس ماطلعش كامل. جرّب تسجيل أقصر وواضح.")
         return None
@@ -4864,13 +5140,10 @@ async def cmd_memory(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     lines = ["اللي فاكره عنك:"]
     if profile.strip():
         lines.extend("• " + p.strip() for p in profile.strip().splitlines() if p.strip())
-    else:
-        lines.append("• مفيش تصحيحات مسجلة.")
     if turns:
-        lines.append("آخر كلام بينا:")
-        for role, text in turns[-2:]:
-            who = "انت" if role == "user" else "أنا"
-            lines.append(f"• {who}: {(text or '')[:120]}")
+        role, text = turns[-1]
+        who = "انت قلت" if role == "user" else "أنا قلت"
+        lines.append(f"آخر حاجة بينا: {who} «{(text or '')[:90]}»")
     await _send(message, "\n".join(lines))
 
 
@@ -4982,6 +5255,20 @@ HELP_PHRASES = ("مساعدة", "help", "بتعرف تعمل ايه", "بتعر�
                 "الأوامر", "اوامر", "الأوردر", "بتعمل ايه")
 
 
+def _wants_memory_dump(low: str) -> bool:
+    """قايمة «اللي فاكره عنك» تطلع بس لو طلبها صريح.
+
+    «انت مش فاكر اسمي؟» سؤال عادي بيتجاوب عليه رد إنساني، مش تقرير ذاكرة.
+    """
+    text = (low or "").strip()
+    if text.startswith(("/memory", "/mem")):
+        return True
+    if any(phrase in text for phrase in ("فاكر عني", "فاكره عني", "بتفتكر عني",
+                                         "ذاكرتك فيها", "فاكر ايه عني", "فاكر إيه عني")):
+        return True
+    return text.strip(" ؟?!.") in {"اللي فاكره عني", "قولي فاكر عني ايه", "انت فاكر عني ايه"}
+
+
 def _intent(text: str) -> str | None:
     """راوتر النوايا: بيمسك الطلبات الواضحة قبل أي موديل، عشان ما تتلخبطش."""
     low = (text or "").strip().lower()
@@ -5000,7 +5287,7 @@ def _intent(text: str) -> str | None:
     if (any(w in low for w in INVITE_WORDS) and len(words) <= 6
             and not low.startswith(("عندي سؤال", "سؤال", "في سؤال"))):
         return "invite"
-    if any(w in low for w in MEMORY_WORDS):
+    if _wants_memory_dump(low):
         return "memory"
     if low.strip(" ؟?!.") in HELP_PHRASES:
         return "help"
@@ -5020,6 +5307,21 @@ def invite_role(settings: Settings, user_id: int) -> str | None:
     if staff_can(int(user_id), "invite", owners):
         return "admin"
     return None
+
+
+def _invite_quota_line_for(settings: Settings, user_id: int, member_left: int) -> str:
+    """سطر واحد بيقول الحقيقة: المالك مفتوح، الأدمن بحدّه، والعضو بحصته."""
+    role = invite_role(settings, int(user_id))
+    if role == "owner":
+        return "انت صاحب سند — مفيش حد على عدد دعواتك."
+    if role == "admin":
+        quota = int(settings.invite_quota)
+        if quota > 0:
+            live = _invite_live_count(_db(), _invite_stamp(), int(user_id))
+            return (f"انت أدمن مسموح له بالدعوات — عندك {_ar_num(live)} من "
+                    f"{_ar_num(quota)} دعوة شغالة.")
+        return "انت أدمن مسموح له بالدعوات — مفيش حد على عدد دعواتك."
+    return f"الباقي لك: {member_left} من {INVITE_MEMBER_QUOTA}."
 
 
 def _invite_quota_line(*, role: str, max_uses: int, admin_quota: int = 0,
@@ -5100,12 +5402,13 @@ async def cmd_links(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     rows = [r for r in member_links(user.id) if not r["revoked_at"]]
     left = member_links_left(user.id)
     used_total = sum(int(r["used_count"]) for r in rows)
+    quota_line = _invite_quota_line_for(settings, user.id, left)
     if not rows:
         await _send(message, f"لسه معملتش لينكات. اكتب /invite وهطلعلك لينك جاهز للنسخ.\n"
-                             f"الباقي لك: {left} من {INVITE_MEMBER_QUOTA}.")
+                             f"{quota_line}")
         return
     lines = [f"لينكاتك: {len(rows)} شغالة، دخل بيهم {used_total}.",
-             f"الباقي لك: {left} من {INVITE_MEMBER_QUOTA}."]
+             quota_line]
     for r in rows[:10]:
         code_note = "اتستخدم" if int(r["used_count"]) >= int(r["max_uses"]) else "متاح"
         lines.append(f"• #{r['id']} — {code_note}، ينتهي {str(r['expires_at'])[:10]}")
@@ -5329,6 +5632,22 @@ def _dl_new_ticket(url: str) -> str:
     return token
 
 
+def _dl_peek(token: str) -> dict | None:
+    """يتأكد إن التذكرة لسه صالحة من غير ما يستهلكها.
+
+    منيو الجودة بيتبني على نفس التذكرة، فلو استهلكناها في خطوة «فيديو»
+    كل زرار جودة بيبقى ميت من أول لحظة — ده بالظبط اللي حصل في الشات.
+    """
+    with _dl_lock:
+        row = _dl_tickets.get(token)
+        if not row:
+            return None
+        if row["used"] or time.time() - row["ts"] > DL_TICKET_TTL:
+            _dl_tickets.pop(token, None)
+            return None
+        return dict(row)
+
+
 def _dl_take(token: str) -> dict | None:
     """ياخد التذكرة مرة واحدة بس. منتهية أو مستعملة → None."""
     with _dl_lock:
@@ -5370,13 +5689,22 @@ def _dl_quality_buttons(token: str) -> InlineKeyboardMarkup:
     ])
 
 
+DL_LOGIN_WALLED = ("instagram.com", "instagr.am")
+
+
 async def _dl_menu(message, url: str) -> None:
     """سطر قصير + أزرار. مفيش تنزيل قبل ما يختار. وبيتبع تحويل /share/ الأول."""
     final = await _dl_resolve(_dl_clean(url))
-    token = _dl_new_ticket(final)
     host = _dl_host(final)
+    if any(host == h or host.endswith("." + h) for h in DL_LOGIN_WALLED):
+        # إنستجرام بيرفض التنزيل من غير حساب — مفيش أزرار من الأول
+        await _send(message, "إنستجرام مش بيدّي تنزيل من غير حساب، فمش هقدر أنزّل اللينك ده. "
+                             "نزّله من التطبيق، أو ابعتلي لينك تاني.")
+        log.info("SANAD_DL skipped reason=login_walled host=%s", host)
+        return
+    token = _dl_new_ticket(final)
     kind = "ريل" if "/reel/" in final else ("بوست" if "/p/" in final else "فيديو")
-    await _send(message, "اللينك من %s (%s). عايز إيه؟" % (host or "الموقع", kind),
+    await _send(message, "اللينك من %s (%s). عايز إيه؟\n(الأزرار شغالة ١٠ دقايق بس)" % (host or "الموقع", kind),
                 reply_markup=_dl_buttons(token, _dl_has_images(final)),
                 disable_web_page_preview=True)
 
@@ -5659,9 +5987,9 @@ async def on_dl_choice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
             pass
         return
     if action == "dlv":
-        row = _dl_take(token)
+        row = _dl_peek(token)
         if row is None:
-            await query.answer("الأزرار دي انتهت. ابعت اللينك تاني.", show_alert=False)
+            await query.answer("الأزرار دي انتهت بعد ١٠ دقايق. ابعت اللينك تاني وأنا أعملك أزرار جديدة.", show_alert=True)
             return
         await query.answer()
         try:
@@ -5672,7 +6000,7 @@ async def on_dl_choice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     if action == "dlq":
         row = _dl_take(token)
         if row is None:
-            await query.answer("الأزرار دي انتهت. ابعت اللينك تاني.", show_alert=False)
+            await query.answer("الأزرار دي انتهت بعد ١٠ دقايق. ابعت اللينك تاني وأنا أعملك أزرار جديدة.", show_alert=True)
             return
         await query.answer()
         height = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else 0
@@ -5685,7 +6013,7 @@ async def on_dl_choice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     if action == "dla":
         row = _dl_take(token)
         if row is None:
-            await query.answer("الأزرار دي انتهت. ابعت اللينك تاني.", show_alert=False)
+            await query.answer("الأزرار دي انتهت بعد ١٠ دقايق. ابعت اللينك تاني وأنا أعملك أزرار جديدة.", show_alert=True)
             return
         await query.answer()
         try:
@@ -5697,7 +6025,7 @@ async def on_dl_choice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     if action == "dli":
         row = _dl_take(token)
         if row is None:
-            await query.answer("الأزرار دي انتهت. ابعت اللينك تاني.", show_alert=False)
+            await query.answer("الأزرار دي انتهت بعد ١٠ دقايق. ابعت اللينك تاني وأنا أعملك أزرار جديدة.", show_alert=True)
             return
         await query.answer()
         try:
@@ -5930,6 +6258,10 @@ async def _broadcast_step(update: Update, context: ContextTypes.DEFAULT_TYPE, te
         await _send(message, f"ماشي، ببعت لـ {total}…")
         sent, failed = await _run_broadcast(context.application, ids, state.get("text", ""))
         log.info("SANAD_BROADCAST owner=sent sent=%d failed=%d total=%d", sent, failed, total)
+        if total <= 0:
+            # تقرير داخلي بصفر مستخدمين ملوش لازمة في شات المستخدم
+            log.info("SANAD_BROADCAST report_skipped reason=empty_audience")
+            return
         await _send(message, f"تم البث: وصلت لـ {sent}، فشلت مع {failed}، من إجمالي {total}.")
 
 
@@ -6863,6 +7195,21 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             and _is_owner(settings, user.id):
         await _broadcast_step(update, context, text)
         return
+    draft = context.user_data.get("exam_draft") if isinstance(context.user_data, dict) else None
+    if draft:
+        questions = exam_parse_questions(text)
+        if not questions:
+            await _send(message, "مقدرتش أقرا أسئلة. ابعت كل سؤال في سطر.\n" + EXAM_HOWTO)
+            return
+        exam_id = exam_create(user.id, draft.get("title") or "امتحان", questions)
+        context.user_data.pop("exam_draft", None)
+        await _send(message, f"سجلت امتحان «{draft.get('title')}» بـ{_ar_num(len(questions))} سؤال (#{exam_id}).\n"
+                             "اكتب /exam open وأنا أطلعلك اللينك.")
+        return
+    if len(text) <= 1 or not re.search(r"[\w\u0600-\u06ff]", text):
+        # نقطة أو حرف واحد: مش سكوت، بنسأل توضيح
+        await _send(message, "مش فاهم قصدك، وضّحلي 🙏")
+        return
     if len(text) > settings.max_input_chars:
         await _send(message, f"الرسالة طويلة أوي. قسّمها وأبعتلي الجزء اللي محتاجه (لحد {settings.max_input_chars} حرف).")
         return
@@ -7237,6 +7584,12 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await _send(message, f"سجلتها ✅ (#{note_id})\n/notes بيوريك كل ملاحظاتك.")
         return
 
+    # طلب فيه أكتر من حاجة: يتنفذ خطوة خطوة قبل أي راوتر بيمسك حاجة واحدة منه
+    if _looks_like_task(text):
+        await _with_progress(message, "بجهّز الخطوات…",
+                             lambda: _handle_task(update, context, text))
+        return
+
     if _wants_reminder(text):
         async with _user_lock(user.id):
             await _handle_reminder(update, context, text)
@@ -7444,7 +7797,8 @@ async def _handle_search_chat(update: Update, context: ContextTypes.DEFAULT_TYPE
     user = update.effective_user
     used = usage(user.id)
     if not settings.enable_search or used["searches"] >= settings.daily_search_limit:
-        await _answer(update, context, chat_system(user_name=user.first_name, extra=persona_style(user.id)), text)
+        await _answer(update, context, chat_system(user_name=user.first_name, extra=persona_style(user.id)),
+                      text, suffix="الرد ده من معرفتي من غير بحث حديث — ممكن يكون فيه حاجة قديمة، وأنا مش متأكد منها ١٠٠٪.")
         return
 
     await _typing(context, update.effective_message.chat_id)
@@ -7452,14 +7806,19 @@ async def _handle_search_chat(update: Update, context: ContextTypes.DEFAULT_TYPE
         results = await web_search(settings, text)
     except Exception as exc:  # noqa: BLE001
         log.info("search skipped: %s", exc)
-        await _answer(update, context, chat_system(user_name=user.first_name, extra=persona_style(user.id)), text)
+        await _answer(update, context, chat_system(user_name=user.first_name, extra=persona_style(user.id)),
+                      text, suffix="الرد ده من معرفتي من غير بحث حديث — ممكن يكون فيه حاجة قديمة، وأنا مش متأكد منها ١٠٠٪.")
         return
 
     bump(user.id, "searches")
     prompt = (
         f"سؤال المستخدم: {text}\n\n"
         f"نتايج بحث حديثة من النت:\n{format_for_model(results)}\n\n"
-        "جاوب من النتايج دي بالعامية المصرية، وقول لو النتايج مش كفاية."
+        "قواعد الرد:\n"
+        "- جاوب من النتايج دي بس، بالعامية المصرية، في ٣ أسطر أو أقل.\n"
+        "- كل معلومة من النتايج لازم جنبها رقم مصدرها بالشكل [1] أو [2] في آخر الجملة.\n"
+        "- ممنوع رقم أو تاريخ أو سعر مش موجود في النتايج. لو النتايج مش كفاية، قول كده صريح.\n"
+        "- متكتبش لينكات في الرد نفسه؛ اللينكات بتتبعت تحت لوحدها."
     )
     await _answer(update, context, search_system(), prompt, max_tokens=700,
                   suffix=f"المصادر: {sources_line(results)}")
@@ -7805,6 +8164,49 @@ _draw_lock = asyncio.Lock()
 _draw_last = 0.0
 
 
+async def _image_prompt_en(settings: Settings, text: str) -> str:
+    """وصف الصورة بالإنجليزي — موديلات الرسم بتفهم الإنجليزي أحسن بكتير."""
+    raw = " ".join((text or "").split())
+    if not raw:
+        return ""
+    if not _ARABIC_RE.search(raw):
+        return raw
+    try:
+        reply = await chat(settings, "انت بتحوّل طلب رسم بالعربي لوصف إنجليزي قصير.",
+                           [], f"حوّل طلب الرسم ده لوصف إنجليزي في سطر واحد، من غير شرح:\n{raw}",
+                           max_tokens=80, profile="fast")
+        line = " ".join(_plain(reply.text).split())
+        return line[:300] if line and not _ARABIC_RE.search(line) else raw
+    except Exception as exc:  # noqa: BLE001
+        log.info("SANAD_DRAW prompt_en_failed %s", type(exc).__name__)
+        return raw
+
+
+async def _draw_cloudflare(settings: Settings, prompt: str) -> bytes | None:
+    """بديل مجاني: Cloudflare Workers AI (flux-schnell) لو المفاتيح موجودة."""
+    if not (settings.cf_account_id and settings.cf_api_token):
+        return None
+    url = (f"https://api.cloudflare.com/client/v4/accounts/{settings.cf_account_id}"
+           "/ai/run/@cf/black-forest-labs/flux-1-schnell")
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(60.0, connect=15.0)) as client:
+            resp = await client.post(url, headers={"Authorization": f"Bearer {settings.cf_api_token}"},
+                                     json={"prompt": prompt[:900]})
+            if resp.status_code != 200:
+                log.info("SANAD_DRAW cf_status=%s", resp.status_code)
+                return None
+            payload = resp.json()
+            result = payload.get("result") or {}
+            b64 = result.get("image") if isinstance(result, dict) else None
+            if b64:
+                import base64
+                data = base64.b64decode(b64)
+                return data if draw_tools.is_image("image/png", data) else None
+    except Exception as exc:  # noqa: BLE001
+        log.info("SANAD_DRAW cf_failed %s", type(exc).__name__)
+    return None
+
+
 async def _draw_image(update: Update, context: ContextTypes.DEFAULT_TYPE, prompt: str,
                       text: str) -> None:
     """ارسملي … : توليد صورة عبر Pollinations وإرسالها كصورة."""
@@ -7813,7 +8215,8 @@ async def _draw_image(update: Update, context: ContextTypes.DEFAULT_TYPE, prompt
     message = update.effective_message
     user = update.effective_user
     width, height = draw_tools.size_from(text)
-    url = draw_tools.build_url(prompt, width, height)
+    prompt_en = await _image_prompt_en(settings, prompt)
+    url = draw_tools.build_url(prompt_en or prompt, width, height)
     started = time.perf_counter()
     async with _draw_lock:
         wait_for = draw_tools.FREE_COOLDOWN_SECONDS - (time.time() - _draw_last)
@@ -7833,14 +8236,22 @@ async def _draw_image(update: Update, context: ContextTypes.DEFAULT_TYPE, prompt
                 body = data if status != 200 else b""
         except (httpx.TimeoutException, httpx.HTTPError) as exc:
             log.warning("SANAD_DRAW failed err=%s", type(exc).__name__)
-            await _send(message, draw_tools.FAIL_LINE)
-            return
+            data = await _draw_cloudflare(settings, prompt_en or prompt) or b""
+            if not data:
+                await _send(message, draw_tools.FAIL_LINE)
+                return
+            status, content_type = 200, "image/png"
         if draw_tools.is_free_limit(status, body):
-            seconds = draw_tools.retry_after(body)
-            _draw_last = time.time() - (draw_tools.FREE_COOLDOWN_SECONDS - seconds)
-            log.info("SANAD_DRAW limit status=%s retry_s=%d", status, seconds)
-            await _send(message, draw_tools.LIMIT_LINE.format(seconds=seconds))
-            return
+            alt = await _draw_cloudflare(settings, prompt_en or prompt)
+            if alt:
+                data, status, content_type = alt, 200, "image/png"
+                log.info("SANAD_DRAW fallback=cloudflare")
+            else:
+                seconds = draw_tools.retry_after(body)
+                _draw_last = time.time() - (draw_tools.FREE_COOLDOWN_SECONDS - seconds)
+                log.info("SANAD_DRAW limit status=%s retry_s=%d", status, seconds)
+                await _send(message, draw_tools.LIMIT_LINE.format(seconds=seconds))
+                return
         if status != 200 or not draw_tools.is_image(content_type, data):
             log.warning("SANAD_DRAW bad_response status=%s type=%s bytes=%d",
                         status, content_type[:40], len(data))
@@ -10308,6 +10719,13 @@ def _private_pilot() -> bool:
     return os.getenv("SANAD_PRIVATE_PILOT", "").strip().lower() != "false"
 
 
+def pilot_preflight_ok() -> bool:
+    """وضع الطيار من غير SANAD_OWNER_ID معناه سكوت تام للكل — نرفض البدء بدل ما نسكت."""
+    if not _private_pilot():
+        return True
+    return bool(_pilot_owner_id())
+
+
 def _pilot_owner_id() -> int:
     value = os.getenv("SANAD_OWNER_ID", "").strip()
     return int(value) if value.isascii() and value.isdecimal() and len(value) <= 16 else 0
@@ -11228,6 +11646,8 @@ def wants_pdf_to_word(caption: str) -> bool:
 
 IMAGE_PDF_MAX_PAGES = 10
 _IMAGE_PDF_ALBUMS: dict[tuple[int, str], dict] = {}
+_IMAGE_PDF_CLOSED: dict[tuple[int, str], float] = {}
+IMAGE_PDF_CLOSED_TTL = 180.0
 _IMAGE_PDF_TASKS: dict[tuple[int, str], "asyncio.Task"] = {}
 
 
@@ -11290,17 +11710,53 @@ def _pdf_file_name(stem: str = "ملف") -> str:
     return f"{base or 'ملف'}.pdf"
 
 
-def images_to_pdf(images: list[bytes], resolution: int = 150) -> bytes:
-    """ملف PDF واحد بصفحة لكل صورة، بنفس الترتيب ونفس نسبة الأبعاد (مفيش قص)."""
+def images_to_pdf(images: list[bytes], resolution: int = 150,
+                  max_pages: int | None = None) -> bytes:
+    """ملف PDF واحد بصفحة لكل صورة، بنفس الترتيب ونفس نسبة الأبعاد (مفيش قص).
+
+    الصفحات بتتحوّل واحدة واحدة وبتتجمّع، فالذاكرة ما بتشيلش غير صورة واحدة
+    مفكوكة. قبل كده كان كل الصور بتتفك مرة واحدة، و١٠ صور ١٢ ميجا كانت
+    توصل ~٨٧٧ ميجا ذاكرة على نسخة حدها ٥١٢.
+    """
     if not images:
         raise ValueError("no images")
-    if len(images) > IMAGE_PDF_MAX_PAGES:
+    limit = int(max_pages or IMAGE_PDF_MAX_PAGES)
+    if len(images) > limit:
         raise ValueError("too many pages")
+    try:
+        from pypdf import PdfReader, PdfWriter
+    except Exception as exc:  # noqa: BLE001
+        log.warning("SANAD_PDF fallback=pil memory_heavy pypdf_unavailable=%s",
+                    type(exc).__name__)
+        PdfReader = None
+    if PdfReader is not None:
+        writer = PdfWriter()
+        for data in images:
+            img = _image_page(data)
+            try:
+                page_buf = io.BytesIO()
+                img.save(page_buf, format="PDF", resolution=resolution)
+            finally:
+                try:
+                    img.close()
+                except Exception:  # noqa: BLE001
+                    pass
+            page_buf.seek(0)
+            writer.append(PdfReader(page_buf))
+        out = io.BytesIO()
+        writer.write(out)
+        return out.getvalue()
     pages = [_image_page(data) for data in images]
     out = io.BytesIO()
     pages[0].save(out, format="PDF", resolution=resolution,
                   save_all=len(pages) > 1, append_images=pages[1:])
     return out.getvalue()
+
+
+def _album_debounce(settings) -> float:
+    """مدة السكون اللي بعدها بنقفل الألبوم — من الإعدادات وبحدود آمنة."""
+    ms = int(getattr(settings, "image_pdf_debounce_ms", 2000) or 2000)
+    return max(0.5, min(10.0, ms / 1000.0))
 
 
 async def _album_collect(update, context, group_id: str, data: bytes, caption: str,
@@ -11312,8 +11768,14 @@ async def _album_collect(update, context, group_id: str, data: bytes, caption: s
     نشترط إن الكابشن عليها، وبنثبت طلب الـPDF على الألبوم كله لما أي صورة تطلبه.
     """
     key = (int(getattr(update.effective_chat, "id", 0)), str(group_id))
+    if key not in _IMAGE_PDF_ALBUMS:
+        closed_at = _IMAGE_PDF_CLOSED.get(key)
+        if closed_at is not None and (time.monotonic() - closed_at) < IMAGE_PDF_CLOSED_TTL:
+            await _send(update.effective_message,
+                        "الألبوم ده اتعمل ملفه خلاص 📄 لو عايز صور تانية، ابعتها في ألبوم جديد.")
+            return
     entry = _IMAGE_PDF_ALBUMS.setdefault(key, {
-        "items": [], "images": [], "wants_pdf": False, "caption": "",
+        "items": [], "images": [], "wants_pdf": False, "caption": "", "acked": False,
         "message": update.effective_message, "context": context,
         "user_id": int(user_id), "settings": settings, "skipped": 0,
     })
@@ -11327,13 +11789,20 @@ async def _album_collect(update, context, group_id: str, data: bytes, caption: s
                                "data": data, "caption": caption})
     else:
         entry["skipped"] += 1
+    if entry["wants_pdf"] and not entry.get("acked"):
+        entry["acked"] = True
+        try:
+            await _send(update.effective_message, "استلمت الصور، بجهّز الملف… 📄")
+        except Exception as exc:  # noqa: BLE001
+            log.warning("SANAD_ALBUM ack_failed %s", type(exc).__name__)
     old = _IMAGE_PDF_TASKS.pop(key, None)
     if old is not None:
         old.cancel()
-    _IMAGE_PDF_TASKS[key] = asyncio.create_task(_album_flush(key))
+    _IMAGE_PDF_TASKS[key] = asyncio.create_task(
+        _album_flush(key, delay=_album_debounce(settings)))
 
 
-async def _album_flush(key: tuple[int, str], delay: float = 1.2) -> None:
+async def _album_flush(key: tuple[int, str], delay: float = 2.0) -> None:
     try:
         await asyncio.sleep(delay)
     except asyncio.CancelledError:
@@ -11342,6 +11811,10 @@ async def _album_flush(key: tuple[int, str], delay: float = 1.2) -> None:
     _IMAGE_PDF_TASKS.pop(key, None)
     if not entry:
         return
+    _IMAGE_PDF_CLOSED[key] = time.monotonic()
+    for stale in [k for k, at in _IMAGE_PDF_CLOSED.items()
+                  if time.monotonic() - at >= IMAGE_PDF_CLOSED_TTL]:
+        _IMAGE_PDF_CLOSED.pop(stale, None)
     message = entry["message"]
     if not entry["wants_pdf"]:
         # ألبوم عادي من غير طلب PDF: كل صورة بتتعامل زي ما كانت بتتعامل قبل كده
@@ -11353,21 +11826,29 @@ async def _album_flush(key: tuple[int, str], delay: float = 1.2) -> None:
             except Exception as exc:  # noqa: BLE001
                 log.warning("SANAD_ALBUM replay_failed %s", type(exc).__name__)
         return
-    images = entry["images"][:IMAGE_PDF_MAX_PAGES]
+    limit = max(1, int(getattr(entry["settings"], "image_pdf_max_pages", IMAGE_PDF_MAX_PAGES)))
+    images = entry["images"][:limit]
     extra = len(entry["images"]) - len(images)
     if not images:
         await _send(message, "مقدرتش أنزّل صور الألبوم. جرّب تبعتها تاني.")
         return
     try:
-        pdf_bytes = await asyncio.to_thread(images_to_pdf, images)
+        pdf_bytes = await asyncio.to_thread(images_to_pdf, images, 150, limit)
     except Exception as exc:  # noqa: BLE001
         log.warning("SANAD_CONVERT album_pdf_failed %s", type(exc).__name__)
         await _send(message, "مقدرتش أجمع الصور في PDF. جرّب صور أوضح أو أصغر.")
         return
+    max_mb = max(1, int(getattr(entry["settings"], "image_pdf_max_mb", 30)))
+    if len(pdf_bytes) > max_mb * 1024 * 1024:
+        got = int(round(len(pdf_bytes) / 1048576))
+        await _send(message, f"الصور اتجمّعت بس الملف طلع {_ar_num(got)} ميجا، "
+                             f"وأكبر من الحد ({_ar_num(max_mb)} ميجا). "
+                             "ابعت صور أقل أو أصغر وأنا أعملهالك.")
+        return
     pages = len(images)
     note = f"الصور بقت ملف PDF ({_ar_num(pages)} صفحة)."
     if extra or entry["skipped"]:
-        note += "\n(في صور زيادة أو مش مقروءة اتشالت — الحد %d صورة في الملف.)" % IMAGE_PDF_MAX_PAGES
+        note += "\n(في صور زيادة أو مش مقروءة اتشالت — الحد %d صورة في الملف.)" % limit
     try:
         await message.reply_document(document=io.BytesIO(pdf_bytes),
                                      filename=_pdf_file_name("صور"), caption=note)
@@ -11432,10 +11913,16 @@ async def _convert_tool(update: Update, context: ContextTypes.DEFAULT_TYPE, data
         return True
     if mime.startswith("image/") and wants_image_to_pdf(caption):
         try:
-            pdf_bytes = images_to_pdf([data])
+            pdf_bytes = images_to_pdf([data], max_pages=1)
         except Exception as exc:  # noqa: BLE001
             log.warning("SANAD_CONVERT image_pdf_failed %s", type(exc).__name__)
             await _send(message, "مقدرتش أحول الصورة لـPDF. جرّب صورة تانية.")
+            return True
+        max_mb = max(1, int(getattr(_settings(context), "image_pdf_max_mb", 30)))
+        if len(pdf_bytes) > max_mb * 1024 * 1024:
+            got = int(round(len(pdf_bytes) / 1048576))
+            await _send(message, f"الملف طلع {_ar_num(got)} ميجا، وأكبر من الحد "
+                                 f"({_ar_num(max_mb)} ميجا). جرّب صورة أصغر.")
             return True
         try:
             await message.reply_document(document=io.BytesIO(pdf_bytes),
@@ -12278,6 +12765,574 @@ async def _voice_file(text: str):
     return mp3 if mp3.exists() and mp3.stat().st_size > 0 else None
 
 
+TASK_PLAN_SYSTEM = """انت مخطط مهام. هتاخد طلب المستخدم وتطلع خطة JSON بس، من غير أي كلام تاني.
+
+الأدوات المتاحة:
+- {"tool": "remind", "text": "اللي يتفكر بيه", "when": "النص الزمني زي بكرة ٥ العصر"}
+- {"tool": "note", "text": "نص الملاحظة"}
+- {"tool": "search", "query": "بحث في النت"}
+- {"tool": "weather", "city": "اسم المدينة"}
+- {"tool": "convert", "text": "تحويل وحدات زي 5 كلم لمتر"}
+
+قواعد:
+- خطوتين لـ٤ بالكتير، وكل خطوة أداة واحدة بس.
+- لو الطلب حاجة واحدة، خطة بخطوة واحدة.
+- لو مفيش أداة مناسبة، ارجع {"steps": []}.
+- ممنوع أي شرح أو نص برة الـJSON."""
+
+TASK_TOOLS = ("remind", "note", "search", "weather", "convert")
+
+
+def _task_steps(text: str) -> list[dict]:
+    """يقرا خطة JSON من رد الموديل، ويتأكد إنها أدوات معروفة بس."""
+    raw = (text or "").strip()
+    start, end = raw.find("{"), raw.rfind("}")
+    if start < 0 or end <= start:
+        return []
+    try:
+        data = json.loads(raw[start:end + 1])
+    except (ValueError, TypeError):
+        return []
+    steps = data.get("steps")
+    if not isinstance(steps, list):
+        return []
+    clean = []
+    for step in steps[:4]:
+        if not isinstance(step, dict):
+            continue
+        tool = str(step.get("tool") or "").strip().lower()
+        if tool in TASK_TOOLS:
+            clean.append(step)
+    return clean
+
+
+async def _run_task_step(settings: Settings, user_id: int, step: dict) -> str:
+    """ينفّذ خطوة واحدة ويرجع سطر نتيجتها."""
+    tool = str(step.get("tool")).lower()
+    if tool == "remind":
+        body = str(step.get("text") or "").strip()[:300]
+        when = str(step.get("when") or "").strip()
+        parsed = _parse_reminder_local(f"{when} {body}".strip()) if when else None
+        if not parsed:
+            return "التذكير: مش فاهم الوقت، قولي بكرة ٥ أو الجمعة الصبح ٩."
+        due, label = parsed
+        rid = add_reminder(user_id, label or body, due)
+        when_ar = human_when(datetime.fromtimestamp(due, CAIRO))
+        return f"فكرتك: {label or body} — {when_ar} (#{rid})"
+    if tool == "note":
+        body = str(step.get("text") or "").strip()
+        if not body:
+            return "الملاحظة: مفيش نص."
+        nid = add_note(user_id, body)
+        return f"حفظت الملاحظة (#{nid}): {body[:80]}"
+    if tool == "search":
+        query = str(step.get("query") or "").strip()
+        if not query:
+            return "البحث: مفيش كلمة بحث."
+        results = await web_search(settings, query)
+        if not results:
+            return f"البحث عن «{query}»: مفيش نتايج."
+        top = results[0]
+        return f"البحث عن «{query}»: {top.title} — {top.url}"
+    if tool == "weather":
+        city = str(step.get("city") or "").strip()
+        if not city:
+            return "الطقس: مفيش مدينة."
+        return "الطقس: " + (await tool_weather(city, "ar"))
+    if tool == "convert":
+        raw = str(step.get("text") or "").strip()
+        if not raw or daily_tools is None:
+            return "التحويل: مفيش حاجة أحوّلها."
+        out = daily_tools.handle(raw)
+        return f"التحويل: {out}" if out else "التحويل: مش فاهم الوحدات دي."
+    return ""
+
+
+def _looks_like_task(text: str) -> bool:
+    """طلب فيه أكتر من حاجة يتعمل، مش سؤال."""
+    low = (text or "").strip().casefold()
+    if len(low) < 8:
+        return False
+    verbs = ("اعمل", "جهّز", "جهز", "نظّم", "نظم", "رتب", "خطط", "خطّط")
+    joined = (" و ", " كمان ", " وبعدين ", " ثم ")
+    return any(v in low for v in verbs) and (sum(low.count(j) for j in joined) >= 1
+                                             or "و" in low)
+
+
+async def _handle_task(update: Update, context: ContextTypes.DEFAULT_TYPE, text: str) -> None:
+    """وضع تنفيذ المهام: خطة من الموديل، تنفيذ محلي، وسطر ملخص."""
+    settings = _settings(context)
+    message = update.effective_message
+    user = update.effective_user
+    try:
+        reply = await chat(settings, TASK_PLAN_SYSTEM, [],
+                           f"طلب المستخدم: {text}", max_tokens=300, profile="smart")
+        steps = _task_steps(reply.text)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("SANAD_TASK plan_failed %s", type(exc).__name__)
+        steps = []
+    if not steps:
+        await _answer(update, context,
+                      chat_system(user_name=user.first_name, mode=get_persona(user.id)),
+                      text, max_tokens=400, model_profile="smart")
+        return
+    lines = []
+    for step in steps:
+        try:
+            line = await _run_task_step(settings, user.id, step)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("SANAD_TASK step_failed tool=%s err=%s", step.get("tool"), type(exc).__name__)
+            line = f"{step.get('tool')}: مش قادر أنفّذها دلوقتي."
+        if line:
+            lines.append("• " + line)
+    await _send(message, "نفّذت اللي طلبته:\n" + "\n".join(lines))
+    log.info("SANAD_TASK steps=%d", len(lines))
+
+
+# ======================================================================
+# امتحانات: لينك مؤقت، الطالب بيجاوب، والمدرس بيشوف النتايج
+# ======================================================================
+
+EXAM_HOWTO = ("ابعت الأسئلة كل سؤال في سطر. لو عايز اختيارات اكتبها بعد علامة | "
+              "وحط * قبل الاختيار الصح:\n"
+              "عاصمة مصر؟ | *القاهرة | اسكندرية | طنطا\n"
+              "اشرح الفرق بين الحرارة والضغط (سؤال مقالي)")
+EXAM_MAX_QUESTIONS = 40
+
+
+def exam_public_base() -> str:
+    """عنوان الموقع اللي اللينك بيتبني عليه."""
+    for key in ("SANAD_PUBLIC_URL", "RENDER_EXTERNAL_URL"):
+        value = (os.getenv(key) or "").strip().rstrip("/")
+        if value:
+            return value if value.startswith("http") else "https://" + value
+    return ""
+
+
+def exam_parse_questions(text: str) -> list[dict]:
+    """كل سطر سؤال؛ والاختيارات بعد | — والنجمة بتعلّم الصح."""
+    out = []
+    for raw in (text or "").splitlines():
+        line = raw.strip(" -•\t")
+        if not line:
+            continue
+        parts = [p.strip() for p in line.split("|")]
+        question = parts[0][:400]
+        if not question:
+            continue
+        options, correct = [], None
+        for opt in parts[1:]:
+            if not opt:
+                continue
+            if opt.startswith("*"):
+                correct = len(options)
+                opt = opt[1:].strip()
+            options.append(opt[:200])
+        out.append({"q": question, "options": options, "correct": correct})
+        if len(out) >= EXAM_MAX_QUESTIONS:
+            break
+    return out
+
+
+def exam_create(owner_id: int, title: str, questions: list[dict]) -> int:
+    with _lock:
+        cur = _db().execute(
+            "INSERT INTO exams(owner_id, title, questions, created_at) VALUES(?,?,?,?)",
+            (int(owner_id), (title or "امتحان")[:120], json.dumps(questions, ensure_ascii=False),
+             now_iso()))
+        _db().commit()
+        return int(cur.lastrowid)
+
+
+def exam_open(exam_id: int, ttl_hours: int = 24) -> str:
+    """بيطلّع توكن جديد للامتحان ويرجّعه (المخزّن hash بس)."""
+    token = secrets.token_urlsafe(24)
+    digest = hashlib.sha256(token.encode("utf-8")).hexdigest()
+    closes = _invite_iso(time.time() + max(1, ttl_hours) * 3600)
+    with _lock:
+        _db().execute("UPDATE exams SET token_hash = ?, closes_at = ?, closed = 0 WHERE id = ?",
+                      (digest, closes, int(exam_id)))
+        _db().commit()
+    return token
+
+
+def exam_by_token(token: str) -> dict | None:
+    digest = hashlib.sha256((token or "").encode("utf-8")).hexdigest()
+    with _lock:
+        row = _db().execute("SELECT * FROM exams WHERE token_hash = ?", (digest,)).fetchone()
+    if not row:
+        return None
+    exam = dict(row)
+    exam["questions"] = json.loads(exam["questions"] or "[]")
+    return exam
+
+
+def exam_is_open(exam: dict) -> tuple[bool, str]:
+    if int(exam.get("closed") or 0):
+        return False, "الامتحان ده اتقفل."
+    closes = exam.get("closes_at")
+    if closes and str(closes) <= now_iso():
+        return False, "وقت الامتحان ده خلص."
+    return True, ""
+
+
+def exam_submit(exam_id: int, student_key: str, answers: dict) -> int:
+    with _lock:
+        cur = _db().execute(
+            "INSERT INTO exam_attempts(exam_id, student_key, answers, submitted_at) VALUES(?,?,?,?)",
+            (int(exam_id), student_key[:64], json.dumps(answers, ensure_ascii=False), now_iso()))
+        _db().commit()
+        return int(cur.lastrowid)
+
+
+def exam_attempts(exam_id: int) -> list[dict]:
+    with _lock:
+        rows = _db().execute(
+            "SELECT * FROM exam_attempts WHERE exam_id = ? ORDER BY id", (int(exam_id),)).fetchall()
+    out = []
+    for row in rows:
+        item = dict(row)
+        item["answers"] = json.loads(item["answers"] or "{}")
+        out.append(item)
+    return out
+
+
+def exam_html(title: str, questions: list[dict], token: str, note: str = "") -> bytes:
+    """صفحة الطالب: عربي RTL، من غير أي ملفات خارجية."""
+    import html as _html
+    parts = [f"<!doctype html><html lang='ar' dir='rtl'><head><meta charset='utf-8'>"
+             f"<meta name='viewport' content='width=device-width,initial-scale=1'>"
+             f"<meta name='robots' content='noindex,nofollow'>"
+             f"<title>{_html.escape(title)}</title>"
+             "<style>*{box-sizing:border-box}"
+             "body{font-family:system-ui,Tahoma,sans-serif;margin:0;padding:18px 14px;"
+             "background:#faf8f3;color:#222;line-height:1.6}"
+             "main{max-width:680px;margin:auto}h1{font-size:21px;margin:0 0 14px}"
+             "fieldset{border:1px solid #ddd;background:#fff;border-radius:12px;"
+             "margin:0 0 14px;padding:10px 14px 14px}"
+             "legend{font-weight:600;padding:0 8px;font-size:16px}"
+             "label{display:block;margin:8px 0;padding:4px 2px}"
+             "textarea{width:100%;padding:10px;border:1px solid #ccc;border-radius:8px;"
+             "font-family:inherit;font-size:15px}"
+             "button{width:100%;margin-top:6px;padding:14px;border:0;border-radius:12px;"
+             "background:#2e7d32;color:#fff;font-size:17px;font-weight:600}"
+             "p.note{color:#8a6d3b;margin:0 0 12px}</style></head><body><main>"]
+    parts.append(f"<h1>{_html.escape(title)}</h1>")
+    if note:
+        parts.append(f"<p class='note'>{_html.escape(note)}</p>")
+    parts.append(f"<form method='post' action='/e/{_html.escape(token)}'>")
+    for i, item in enumerate(questions):
+        parts.append(f"<fieldset><legend>{i + 1}. {_html.escape(item.get('q', ''))}</legend>")
+        options = item.get("options") or []
+        if options:
+            for j, opt in enumerate(options):
+                parts.append(f"<label><input type='radio' name='q{i}' value='{j}'> "
+                             f"{_html.escape(opt)}</label>")
+        else:
+            parts.append(f"<textarea name='q{i}' rows='3' placeholder='اكتب إجابتك'></textarea>")
+        parts.append("</fieldset>")
+    parts.append("<button type='submit'>سلّم الإجابة</button></form></main></body></html>")
+    return "".join(parts).encode("utf-8")
+
+
+# ======================================================================
+# كاشير: منتجات، بيعة بسطر واحد، وتقرير اليوم
+# ======================================================================
+
+POS_HOWTO = ("الكاشير:\n"
+             "/pos add اسم المنتج 25 — تضيف منتج\n"
+             "/pos sell اسم المنتج 2 — تسجل بيعة\n"
+             "/pos today — تقرير النهاردة\n"
+             "/pos items — منتجاتك\n"
+             "/pos export — ملف بكل المبيعات")
+
+
+def pos_money(text: str) -> int | None:
+    """«25» أو «25.5» أو «٢٥» → قروش. بيرجع None لو مش رقم."""
+    raw = (text or "").strip().translate(str.maketrans("٠١٢٣٤٥٦٧٨٩", "0123456789"))
+    raw = raw.replace(",", "").replace("ج", "").replace("جنيه", "").strip()
+    if not raw or len(raw) > 12:
+        return None
+    try:
+        value = float(raw)
+    except ValueError:
+        return None
+    if value < 0 or value > 1_000_000:
+        return None
+    return int(round(value * 100))
+
+
+def pos_money_text(q: int) -> str:
+    """قروش → «25» أو «25.50» بالأرقام العربية."""
+    q = int(q)
+    whole, frac = divmod(q, 100)
+    return _ar_num(whole) if frac == 0 else f"{_ar_num(whole)}.{_ar_num(frac):0>2}"
+
+
+def pos_add_item(owner_id: int, name: str, price_q: int) -> int:
+    with _lock:
+        cur = _db().execute("INSERT INTO pos_items(owner_id, name, price_q, created_at) VALUES(?,?,?,?)",
+                            (int(owner_id), name[:80], int(price_q), now_iso()))
+        _db().commit()
+        return int(cur.lastrowid)
+
+
+def pos_find_item(owner_id: int, name: str) -> dict | None:
+    """أقرب منتج بالاسم؛ بيقبل جزء من الاسم لو واحد بس طابقه."""
+    want = (name or "").strip().casefold()
+    if not want:
+        return None
+    with _lock:
+        rows = _db().execute("SELECT * FROM pos_items WHERE owner_id = ? ORDER BY id",
+                             (int(owner_id),)).fetchall()
+    exact = [r for r in rows if r["name"].strip().casefold() == want]
+    if exact:
+        return dict(exact[-1])
+    partial = [r for r in rows if want in r["name"].casefold()]
+    return dict(partial[-1]) if len(partial) == 1 else None
+
+
+def pos_items(owner_id: int) -> list[dict]:
+    with _lock:
+        rows = _db().execute("SELECT * FROM pos_items WHERE owner_id = ? ORDER BY name",
+                             (int(owner_id),)).fetchall()
+    return [dict(r) for r in rows]
+
+
+def pos_sell(owner_id: int, item: dict, qty: int) -> int:
+    qty = max(1, int(qty))
+    total = int(item["price_q"]) * qty
+    with _lock:
+        cur = _db().execute(
+            "INSERT INTO pos_sales(owner_id, item_id, name, qty, price_q, total_q, created_at)"
+            " VALUES(?,?,?,?,?,?,?)",
+            (int(owner_id), int(item["id"]), item["name"], qty, int(item["price_q"]), total, now_iso()))
+        _db().commit()
+        return int(cur.lastrowid)
+
+
+def pos_day(owner_id: int, day: str) -> list[dict]:
+    with _lock:
+        rows = _db().execute("SELECT * FROM pos_sales WHERE owner_id = ? AND created_at LIKE ?"
+                             " ORDER BY id", (int(owner_id), day[:10] + "%")).fetchall()
+    return [dict(r) for r in rows]
+
+
+def pos_today_report(owner_id: int, day: str) -> str:
+    sales = pos_day(owner_id, day)
+    if not sales:
+        return "مفيش مبيعات النهاردة لسه. سجّل بيعة بـ /pos sell اسم المنتج."
+    total = sum(int(row["total_q"]) for row in sales)
+    per_item: dict[str, int] = {}
+    for row in sales:
+        per_item[row["name"]] = per_item.get(row["name"], 0) + int(row["qty"])
+    lines = [f"مبيعات {day[:10]}: {pos_money_text(total)} جنيه في {_ar_num(len(sales))} بيعة."]
+    top = sorted(per_item.items(), key=lambda kv: -kv[1])[:5]
+    for name, qty in top:
+        lines.append(f"• {name} — {_ar_num(qty)}")
+    return "\n".join(lines)
+
+
+async def cmd_pos(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """كاشير بسيط: منتجات ومبيعات وتقرير يوم."""
+    message = update.effective_message
+    user = update.effective_user
+    args = [a.strip() for a in (context.args or []) if a.strip()]
+    action = (args[0].casefold() if args else "")
+
+    if action == "add":
+        rest = " ".join(args[1:]).strip()
+        if not rest:
+            await _send(message, POS_HOWTO)
+            return
+        parts = rest.split()
+        price = pos_money(parts[-1]) if len(parts) > 1 else None
+        if price is None:
+            await _send(message, "اكتب السعر في الآخر بالأرقام: /pos add شاي 25")
+            return
+        name = " ".join(parts[:-1]).strip()
+        if not name:
+            await _send(message, "اكتب اسم المنتج الأول: /pos add شاي 25")
+            return
+        item_id = pos_add_item(user.id, name, price)
+        await _send(message, f"ضفت «{name}» بـ{pos_money_text(price)} جنيه (#{item_id}).")
+        return
+
+    if action == "sell":
+        rest = " ".join(args[1:]).strip()
+        if not rest:
+            await _send(message, "اكتب اسم المنتج: /pos sell شاي 2")
+            return
+        parts = rest.split()
+        qty = 1
+        if len(parts) > 1 and parts[-1].isdigit():
+            qty = max(1, min(999, int(parts[-1])))
+            parts = parts[:-1]
+        name = " ".join(parts).strip()
+        item = pos_find_item(user.id, name)
+        if item is None:
+            await _send(message, f"مفيش منتج اسمه «{name}». ضيفه الأول بـ /pos add {name} 25")
+            return
+        pos_sell(user.id, item, qty)
+        total = int(item["price_q"]) * qty
+        await _send(message, f"اتسجلت: {item['name']} × {_ar_num(qty)} = "
+                             f"{pos_money_text(total)} جنيه.")
+        return
+
+    if action == "today":
+        await _send(message, pos_today_report(user.id, now_iso()))
+        return
+
+    if action == "items":
+        rows = pos_items(user.id)
+        if not rows:
+            await _send(message, "مفيش منتجات. ابدأ بـ /pos add اسم المنتج 25")
+            return
+        lines = ["منتجاتك:"]
+        for row in rows:
+            lines.append(f"#{row['id']} {row['name']} — {pos_money_text(row['price_q'])}")
+        lines.append("/pos sell الاسم لتسجيل بيعة.")
+        await _send(message, "\n".join(lines)[:3800])
+        return
+
+    if action == "export":
+        with _lock:
+            rows = _db().execute("SELECT * FROM pos_sales WHERE owner_id = ? ORDER BY id",
+                                 (int(user.id),)).fetchall()
+        if not rows:
+            await _send(message, "مفيش مبيعات تتصدّر لسه.")
+            return
+        csv_lines = ["التاريخ,المنتج,الكمية,السعر,الإجمالي"]
+        for row in rows:
+            csv_lines.append(",".join([
+                str(row["created_at"])[:19], str(row["name"]).replace(",", " "),
+                str(row["qty"]), pos_money_text(row["price_q"]), pos_money_text(row["total_q"])]))
+        data = ("\ufeff" + "\n".join(csv_lines)).encode("utf-8")
+        try:
+            await message.reply_document(document=io.BytesIO(data), filename="مبيعات.csv",
+                                         caption=f"كل المبيعات ({_ar_num(len(rows))} بيعة).")
+        except TelegramError as exc:
+            log.warning("SANAD_POS export_failed %s", type(exc).__name__)
+            await _send(message, "مش قادر أبعت الملف دلوقتي. جرّب تاني.")
+        return
+
+    await _send(message, POS_HOWTO)
+
+
+async def cmd_exam(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """امتحانات: new / open / close / results / list."""
+    settings = _settings(context)
+    message = update.effective_message
+    user = update.effective_user
+    args = [a.strip() for a in (context.args or []) if a.strip()]
+    action = (args[0].casefold() if args else "")
+
+    if action == "new":
+        title = " ".join(args[1:]).strip() or "امتحان"
+        context.user_data["exam_draft"] = {"title": title}
+        await _send(message, f"تمام، امتحان «{title}».\n{EXAM_HOWTO}")
+        return
+    if action == "open":
+        with _lock:
+            row = _db().execute("SELECT * FROM exams WHERE owner_id = ? ORDER BY id DESC LIMIT 1",
+                                (int(user.id),)).fetchone()
+        if not row:
+            await _send(message, "مفيش امتحان متسجل. ابدأ بـ /exam new اسم الامتحان.")
+            return
+        base = exam_public_base()
+        if not base:
+            await _send(message, "محتاج عنوان الموقع في SANAD_PUBLIC_URL عشان أقدر أبني اللينك.")
+            return
+        token = exam_open(int(row["id"]), settings.exam_ttl_hours)
+        link = f"{base}/e/{token}"
+        await _send(message, f"الامتحان «{row['title']}» فتح ✅\n"
+                             f"ابعت اللينك ده للطلبة:\n{link}\n"
+                             f"شغال {_ar_num(settings.exam_ttl_hours)} ساعة، وتقدر تقفله في أي وقت بـ /exam close.")
+        return
+    if action == "close":
+        with _lock:
+            row = _db().execute("SELECT id, title FROM exams WHERE owner_id = ? ORDER BY id DESC LIMIT 1",
+                                (int(user.id),)).fetchone()
+            if row:
+                _db().execute("UPDATE exams SET closed = 1, token_hash = NULL WHERE id = ?", (int(row["id"]),))
+                _db().commit()
+        if not row:
+            await _send(message, "مفيش امتحان تقفله.")
+            return
+        await _send(message, f"قفلت «{row['title']}». اللينك مبقاش شغال.")
+        return
+    if action == "results":
+        with _lock:
+            row = _db().execute("SELECT * FROM exams WHERE owner_id = ? ORDER BY id DESC LIMIT 1",
+                                (int(user.id),)).fetchone()
+        if not row:
+            await _send(message, "مفيش امتحان متسجل.")
+            return
+        attempts = exam_attempts(int(row["id"]))
+        questions = json.loads(row["questions"] or "[]")
+        if not attempts:
+            await _send(message, f"«{row['title']}»: مفيش إجابات لسه.")
+            return
+        lines = [f"«{row['title']}» — {_ar_num(len(attempts))} إجابة."]
+        for n, attempt in enumerate(attempts, 1):
+            answers = attempt["answers"]
+            correct = 0
+            total = 0
+            for i, q in enumerate(questions):
+                if q.get("correct") is None:
+                    continue
+                total += 1
+                if str(answers.get(f"q{i}")) == str(q["correct"]):
+                    correct += 1
+            score = f" — {_ar_num(correct)}/{_ar_num(total)}" if total else ""
+            lines.append(f"• إجابة {_ar_num(n)}{score} — {str(attempt['submitted_at'])[:16]}")
+        csv_lines = ["attempt,submitted_at," + ",".join(f"q{i + 1}" for i in range(len(questions)))]
+        for n, attempt in enumerate(attempts, 1):
+            row_cells = [str(n), str(attempt["submitted_at"])[:19]]
+            for i in range(len(questions)):
+                row_cells.append(str(attempt["answers"].get(f"q{i}", "")).replace(",", " "))
+            csv_lines.append(",".join(row_cells))
+        data = ("\ufeff" + "\n".join(csv_lines)).encode("utf-8")
+        await _send(message, "\n".join(lines))
+        try:
+            await message.reply_document(document=io.BytesIO(data), filename="نتايج-الامتحان.csv",
+                                         caption="كل الإجابات في ملف.")
+        except TelegramError as exc:
+            log.warning("SANAD_EXAM csv_failed %s", type(exc).__name__)
+        return
+    with _lock:
+        rows = _db().execute("SELECT id, title, closed, closes_at FROM exams WHERE owner_id = ?"
+                             " ORDER BY id DESC LIMIT 5", (int(user.id),)).fetchall()
+    if not rows:
+        await _send(message, "مفيش امتحانات. ابدأ بـ /exam new اسم الامتحان.\n" + EXAM_HOWTO)
+        return
+    lines = ["امتحاناتك:"]
+    for row in rows:
+        state = "مقفول" if row["closed"] else f"مفتوح لحد {str(row['closes_at'] or '-')[:16]}"
+        lines.append(f"• #{row['id']} {row['title']} — {state}")
+    lines.append("/exam open لفتح واحد، /exam close لقفله، /exam results للنتايج.")
+    await _send(message, "\n".join(lines))
+
+
+async def cmd_say(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """«/قول أي كلام» — سند يقولها بصوته. من غير نص → بيقول آخر رد."""
+    message = update.effective_message
+    user = update.effective_user
+    wanted = " ".join(context.args or []).strip()
+    if not wanted:
+        turns, _ = mem_recall(user.id, 4)
+        last = next((t for role, t in reversed(turns) if role == "model"), "")
+        wanted = _tts_plain(last, 400) if last else ""
+    if not wanted:
+        await _send(message, "اكتب اللي عايز أقوله بصوتي، مثال:\n`/قول صباح الخير يا مصطفى`")
+        return
+    if len(wanted) > 900:
+        await _send(message, "النص طويل على الصوت. خليه أقل من ٩٠٠ حرف وأنا أقوله.")
+        return
+    await _typing(context, message.chat_id)
+    await _send_voice(message, wanted)
+
+
 async def _send_voice(message, text: str) -> bool:
     path = await _voice_file(text)
     if path is None:
@@ -12586,6 +13641,9 @@ def register(app: Application) -> None:
     app.add_handler(CommandHandler("devdone", cmd_devdone))
     app.add_handler(CommandHandler("devreject", cmd_devreject))
     app.add_handler(CommandHandler("video", cmd_video))
+    app.add_handler(CommandHandler("pos", cmd_pos))
+    app.add_handler(CommandHandler("exam", cmd_exam))
+    app.add_handler(CommandHandler("say", cmd_say))
     app.add_handler(CommandHandler("remind", cmd_remind))
     app.add_handler(CommandHandler("reminders", cmd_reminders))
     app.add_handler(CommandHandler("unremind", cmd_unremind))
@@ -13962,6 +15020,46 @@ def _intent_probe(questions: list[str]) -> tuple[int, bytes]:
 
 
 class _HealthHandler(BaseHTTPRequestHandler):
+    def _exam_reply(self, status: int, note: str, body: bytes) -> None:
+        self.send_response(status)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("X-Robots-Tag", "noindex, nofollow")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_POST(self) -> None:  # noqa: N802
+        path, _, _query = self.path.partition("?")
+        if not path.startswith("/e/"):
+            self._exam_reply(404, "not found", b"<h1>404</h1>")
+            return
+        token = path[3:].strip("/")
+        exam = exam_by_token(token)
+        if exam is None:
+            self._exam_reply(404, "اللينك ده مش شغال.", "<h1>اللينك ده مش شغال</h1>".encode())
+            return
+        is_open, why = exam_is_open(exam)
+        if not is_open:
+            self._exam_reply(410, why, f"<h1>{why}</h1>".encode())
+            return
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+            raw = self.rfile.read(min(length, 200_000)).decode("utf-8", "replace")
+            form = urllib.parse.parse_qs(raw, keep_blank_values=True)
+        except Exception:  # noqa: BLE001
+            self._exam_reply(400, "مش قادر أقرا الإجابة.", "<h1>جرّب تاني</h1>".encode())
+            return
+        answers = {key: (values[0] if values else "")[:1000] for key, values in form.items()
+                   if key.startswith("q") and key[1:].isdigit()}
+        if not answers:
+            self._exam_reply(400, "مفيش إجابات.", "<h1>مفيش إجابات</h1>".encode())
+            return
+        student = (self.headers.get("X-Forwarded-For") or self.client_address[0] or "")[:64]
+        exam_submit(int(exam["id"]), student, answers)
+        log.info("SANAD_EXAM submit exam=%s answers=%d", exam["id"], len(answers))
+        self._exam_reply(200, "تم", "<h1>تم تسليم إجابتك ✅</h1><p>تقدر تقفل الصفحة.</p>".encode())
+
     def do_GET(self) -> None:  # noqa: N802
         path, _, query = self.path.partition("?")
         if path.rstrip("/") == "/selftest":
@@ -13981,6 +15079,18 @@ class _HealthHandler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
+            return
+        if path.startswith("/e/"):
+            token = path[3:].strip("/")
+            exam = exam_by_token(token)
+            if exam is None:
+                self._exam_reply(404, "اللينك ده مش شغال.", "<h1>اللينك ده مش شغال</h1>".encode())
+                return
+            is_open, why = exam_is_open(exam)
+            if not is_open:
+                self._exam_reply(410, why, f"<h1>{why}</h1>".encode())
+                return
+            self._exam_reply(200, "امتحان", exam_html(exam["title"], exam["questions"], token))
             return
         if path.rstrip("/") == "/logtest":
             params = urllib.parse.parse_qs(query)
@@ -15145,6 +16255,11 @@ def _telegram_call(token: str, method: str) -> dict:
     return response.json()
 
 
+def _expected_username() -> str:
+    """اسم البوت المتوقع في فحص البدء — من BOT_USERNAME وبيرجع للقيمة القديمة."""
+    return (_str("BOT_USERNAME", "sanad1_ai_bot") or "sanad1_ai_bot").lstrip("@").strip()
+
+
 def preflight_or_stop(token: str) -> None:
     """Read identity and queue metadata only; nothing is consumed and nothing is logged."""
     try:
@@ -15154,10 +16269,11 @@ def preflight_or_stop(token: str) -> None:
         log.error("SANAD_PREFLIGHT stopped reason=%s", type(exc).__name__)
         raise SystemExit(1) from None
     allow_backlog = os.getenv("SANAD_ALLOW_BACKLOG", "").strip().lower() in {"1", "true", "yes", "on"}
+    expected = _expected_username()
     ok = _preflight_ok(me.get("username"), info.get("url"), info.get("pending_update_count"),
-                       allow_backlog=allow_backlog)
+                       expected=expected, allow_backlog=allow_backlog)
     log.warning("SANAD_PREFLIGHT expected_identity=%s pending=%s webhook=%s backlog_allowed=%s",
-                (me.get("username") or "").casefold() == "sanad1_ai_bot",
+                (me.get("username") or "").casefold() == expected.casefold(),
                 info.get("pending_update_count"), bool(info.get("url")), allow_backlog)
     if not ok:
         log.error("SANAD_PREFLIGHT stopped: backlog or unexpected account. No polling started.")
@@ -15202,6 +16318,10 @@ def main() -> None:
         .post_stop(post_stop)
         .build()
     )
+    if not pilot_preflight_ok():
+        log.error("SANAD_PILOT owner_missing — وضع الطيار شغال من غير SANAD_OWNER_ID،"
+                  " والبوت كان هيسكت للكل. مش هنبدأ.")
+        raise SystemExit(1)
     app.bot_data["settings"] = settings
     register(app)
 
