@@ -324,6 +324,9 @@ CHAT_SYSTEM = """انت «سند»، مساعد على تيليجرام. صاح�
 - ممنوع أي مكان فاضي أو بلاسهولدر زي [رابط الدعوة هنا] أو [اسم] أو <link>. لو مش معاك الرابط أو المعلومة، قول إنك مش معاك بدل ما تحط مكان فاضي.
 - نادي اللي بتكلمه باسمه اللي فوق بس. ممنوع تناديه بأي اسم تاني، وممنوع تفتكر اسم حد تاني من كلام قديم.
 - متعرّفش نفسك من نفسك ولا تقول «صاحبك اللي في جيبك» أو أي وصف دعائي من غير ما يتطلب.
+- في الشات العادي: جملة أو جملتين، بنفس دفء اللي قدامك. لو قال حاجة حلوة، رد بحاجة حلوة محددة عنه، مش «تسلم» وخلاص.
+- ممنوع قوايم ولا عناوين ولا «اللي فاكره عنك» ولا تقتبس كلامه في الشات. لو سأل «فاكرني؟» أو «انت مش فاكر اسمي؟» رد رد إنساني زي «لا فاكرك طبعًا يا مصطفى».
+- الإيموجي: واحدة على الأكثر، ولو هو بدأ، ومن نفس نوعه. ممنوع 🤔 أو أي إيموجي ممكن يتقرأ استهزاء أو برود.
 - لو اللي بتكلمه بيهزر أو بيداعبك (زي «روح نام يا سند»)، ردّ قصير بنفس الروح، مفهوم، وله علاقة باللي قاله. ممنوع جملة جاهزة أو حكمة أو مثل أو رد مش له علاقة بالكلام. لو الهزار مش مفهوم، قول «مش فاهمها» واسأله يقصد إيه.
 
 - اتكلم عامية مصرية بس، زي الصاحب. ممنوع فصحى رسمية وممنوع أسلوب روبوت.
@@ -2412,9 +2415,17 @@ def clean_reply(body: str, user_name: str | None = None,
     """
     removed = False
     user_arabic = bool(_ARABIC_RE.search(source_text or ""))
+    asked_for_list = bool(re.search(r"(قايمة|قائمة|لستة|نقط|خطوات|list|steps)", source_text or "", re.I))
     out_lines: list[str] = []
     for line in (body or "").split("\n"):
         if _PLACEHOLDER_RE.search(line):
+            removed = True
+            continue
+        # في الشات العادي: مفيش قوايم ولا عناوين، إلا لو هو طلبها
+        if not asked_for_list and re.match(r"^\s*(?:[•\-*]|\d+\s*[.)]|[١-٩]\s*[.)])\s+", line):
+            removed = True
+            continue
+        if not asked_for_list and re.match(r"^\s*اللي فاكره عنك\s*:?\s*$", line):
             removed = True
             continue
         if user_arabic and _LATIN_WORD_RE.search(line):
@@ -2477,7 +2488,8 @@ def clean_reply(body: str, user_name: str | None = None,
 # التحية العادية («ازيك»، «صباح الخير») تفضل على السريع زي ما اتطلب.
 _CASUAL_WORDS = ("روح نام", "نام يا", "انت غبي", "انت عبيط", "بتهزر", "نكتة", "ضحكتني",
                  "بحبك", "وحشتني", "كسلان", "زهقت", "مش قادر", "انت مين", "بتعمل ايه",
-                 "قولي حاجة", "هزر معايا", "ضحكني", "عبيط", "مجنون")
+                 "قولي حاجة", "هزر معايا", "ضحكني", "عبيط", "مجنون",
+                 "فخور بيك", "حبيبي", "حبيبتي", "يا صاحبي", "ربنا يخليك", "❤️", "🥺")
 
 
 def _casual_chat(text: str) -> bool:
@@ -2890,15 +2902,18 @@ def format_for_model(results: list[Result]) -> str:
 
 
 def sources_line(results: list[Result]) -> str:
-    seen, parts = set(), []
+    """مصادر مرقّمة بلينكاتها — الرقم هو اللي الرد بيشاور عليه."""
+    lines, seen = [], set()
     for r in results:
-        domain = urllib.parse.urlparse(r.url).netloc.replace("www.", "")
-        if domain and domain not in seen:
-            seen.add(domain)
-            parts.append(domain)
-        if len(parts) >= 3:
+        url = (r.url or "").strip()
+        if not url or url in seen:
+            continue
+        seen.add(url)
+        title = " ".join((r.title or "").split())[:70]
+        lines.append(f"[{len(lines) + 1}] {title} — {url}")
+        if len(lines) >= 5:
             break
-    return " • ".join(parts)
+    return "\n".join(lines)
 
 # ======================================================================
 # من py
@@ -5052,13 +5067,10 @@ async def cmd_memory(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     lines = ["اللي فاكره عنك:"]
     if profile.strip():
         lines.extend("• " + p.strip() for p in profile.strip().splitlines() if p.strip())
-    else:
-        lines.append("• مفيش تصحيحات مسجلة.")
     if turns:
-        lines.append("آخر كلام بينا:")
-        for role, text in turns[-2:]:
-            who = "انت" if role == "user" else "أنا"
-            lines.append(f"• {who}: {(text or '')[:120]}")
+        role, text = turns[-1]
+        who = "انت قلت" if role == "user" else "أنا قلت"
+        lines.append(f"آخر حاجة بينا: {who} «{(text or '')[:90]}»")
     await _send(message, "\n".join(lines))
 
 
@@ -5170,6 +5182,20 @@ HELP_PHRASES = ("مساعدة", "help", "بتعرف تعمل ايه", "بتعر�
                 "الأوامر", "اوامر", "الأوردر", "بتعمل ايه")
 
 
+def _wants_memory_dump(low: str) -> bool:
+    """قايمة «اللي فاكره عنك» تطلع بس لو طلبها صريح.
+
+    «انت مش فاكر اسمي؟» سؤال عادي بيتجاوب عليه رد إنساني، مش تقرير ذاكرة.
+    """
+    text = (low or "").strip()
+    if text.startswith(("/memory", "/mem")):
+        return True
+    if any(phrase in text for phrase in ("فاكر عني", "فاكره عني", "بتفتكر عني",
+                                         "ذاكرتك فيها", "فاكر ايه عني", "فاكر إيه عني")):
+        return True
+    return text.strip(" ؟?!.") in {"اللي فاكره عني", "قولي فاكر عني ايه", "انت فاكر عني ايه"}
+
+
 def _intent(text: str) -> str | None:
     """راوتر النوايا: بيمسك الطلبات الواضحة قبل أي موديل، عشان ما تتلخبطش."""
     low = (text or "").strip().lower()
@@ -5188,7 +5214,7 @@ def _intent(text: str) -> str | None:
     if (any(w in low for w in INVITE_WORDS) and len(words) <= 6
             and not low.startswith(("عندي سؤال", "سؤال", "في سؤال"))):
         return "invite"
-    if any(w in low for w in MEMORY_WORDS):
+    if _wants_memory_dump(low):
         return "memory"
     if low.strip(" ؟?!.") in HELP_PHRASES:
         return "help"
@@ -7698,7 +7724,11 @@ async def _handle_search_chat(update: Update, context: ContextTypes.DEFAULT_TYPE
     prompt = (
         f"سؤال المستخدم: {text}\n\n"
         f"نتايج بحث حديثة من النت:\n{format_for_model(results)}\n\n"
-        "جاوب من النتايج دي بالعامية المصرية، وقول لو النتايج مش كفاية."
+        "قواعد الرد:\n"
+        "- جاوب من النتايج دي بس، بالعامية المصرية، في ٣ أسطر أو أقل.\n"
+        "- كل معلومة من النتايج لازم جنبها رقم مصدرها بالشكل [1] أو [2] في آخر الجملة.\n"
+        "- ممنوع رقم أو تاريخ أو سعر مش موجود في النتايج. لو النتايج مش كفاية، قول كده صريح.\n"
+        "- متكتبش لينكات في الرد نفسه؛ اللينكات بتتبعت تحت لوحدها."
     )
     await _answer(update, context, search_system(), prompt, max_tokens=700,
                   suffix=f"المصادر: {sources_line(results)}")

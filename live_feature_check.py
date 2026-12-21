@@ -1,0 +1,276 @@
+"""فحص حي لكل ميزة على الكود المنشور.
+
+بيشغّل نفس الهاندلرز اللي رسالة تيليجرام بتوصلها، بموديل حقيقي وقاعدة بيانات
+حقيقية، من غير أي اتصال بتيليجرام نفسه. بيتشغّل على السيرفر:
+
+    python live_feature_check.py
+
+كل سطر: الميزة، اللي اتبعت، اللي رجع، والنتيجة.
+"""
+from __future__ import annotations
+
+import asyncio
+import dataclasses
+import io
+import os
+import sys
+import tempfile
+from types import SimpleNamespace
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import bot  # noqa: E402
+
+bot.init(os.environ.get("DATA_DIR") or tempfile.mkdtemp(prefix="sanad-livecheck-"))
+SETTINGS = dataclasses.replace(bot.load(), cooldown_seconds=0,
+                               daily_msg_limit=1000, daily_file_limit=1000,
+                               daily_search_limit=1000, daily_video_limit=1000)
+UID = int(os.environ.get("SANAD_CHECK_USER") or "910000999")
+OWNER = int(os.environ.get("SANAD_OWNER_ID") or os.environ.get("OWNER_ID") or UID)
+
+
+class Msg:
+    def __init__(self, text: str = "") -> None:
+        self.text = text
+        self.caption = ""
+        self.chat_id = UID
+        self.chat = SimpleNamespace(id=UID, type="private", title="")
+        self.photo = []
+        self.document = None
+        self.video = None
+        self.voice = None
+        self.audio = None
+        self.media_group_id = None
+        self.entities = []
+        self.reply_to_message = None
+        self.sent: list[str] = []
+        self.docs: list[tuple[str, bytes]] = []
+        self.photos: list[bytes] = []
+
+    async def reply_text(self, text, **kw):
+        self.sent.append(str(text))
+        return SimpleNamespace(message_id=len(self.sent))
+
+    async def edit_text(self, text, **kw):
+        self.sent.append(str(text))
+        return SimpleNamespace(message_id=1)
+
+    async def reply_document(self, document=None, filename=None, caption=None, **kw):
+        data = b""
+        try:
+            data = document.read() if hasattr(document, "read") else bytes(document)
+        except Exception:  # noqa: BLE001
+            data = b""
+        self.docs.append((filename or "", data))
+        if caption:
+            self.sent.append(str(caption))
+        return SimpleNamespace(message_id=1)
+
+    async def reply_photo(self, photo=None, caption=None, **kw):
+        try:
+            data = photo.read() if hasattr(photo, "read") else bytes(photo or b"")
+        except Exception:  # noqa: BLE001
+            data = b""
+        self.photos.append(data)
+        return SimpleNamespace(message_id=1)
+
+    async def reply_video(self, video=None, caption=None, **kw):
+        self.sent.append(str(caption or "video"))
+        return SimpleNamespace(message_id=1)
+
+    async def delete(self, **kw):
+        return True
+
+    async def set_reaction(self, *a, **k):
+        return True
+
+
+class FakeBot:
+    id = 1
+    username = SETTINGS.bot_username
+    first_name = "سند"
+
+    def __init__(self) -> None:
+        self.payload: dict[str, bytes] = {}
+
+    async def get_file(self, file_id):
+        payload = self.payload
+
+        class F:
+            async def download_as_bytearray(self):
+                return bytearray(payload.get(file_id, b""))
+        return F()
+
+    async def send_message(self, chat_id, text, **kw):
+        return SimpleNamespace(message_id=1)
+
+    async def send_photo(self, *a, **k):
+        return SimpleNamespace(message_id=1)
+
+    async def send_chat_action(self, *a, **k):
+        return True
+
+    async def delete_message(self, *a, **k):
+        return True
+
+
+class App:
+    def __init__(self) -> None:
+        self.bot_data = {"settings": SETTINGS}
+        self.bot = FakeBot()
+        self.handlers: dict = {}
+
+    def add_handler(self, handler, group=0):
+        self.handlers.setdefault(group, []).append(handler)
+
+
+class Ctx:
+    def __init__(self, app, args=None) -> None:
+        self.application = app
+        self.bot = app.bot
+        self.args = list(args or [])
+        self.user_data: dict = {}
+        self.chat_data: dict = {}
+        self.bot_data = app.bot_data
+
+
+class Upd:
+    def __init__(self, uid: int, text: str = "", args=None) -> None:
+        self.effective_message = Msg(text)
+        self.message = self.effective_message
+        self.effective_user = SimpleNamespace(id=uid, username="check", first_name="مصطفى",
+                                              is_bot=False, language_code="ar")
+        self.effective_chat = SimpleNamespace(id=uid, type="private")
+        self.update_id = 1
+        self.callback_query = None
+        self.my_chat_member = None
+        self.business_connection = None
+
+
+def _img(seed: int = 0, w: int = 600, h: int = 800) -> bytes:
+    from PIL import Image
+    buf = io.BytesIO()
+    Image.new("RGB", (w, h), (20 * seed % 255, 90, 150)).save(buf, "JPEG", quality=80)
+    return buf.getvalue()
+
+
+RESULTS: list[tuple[str, str, str, str]] = []
+
+_PROVIDER_DOWN = ("خدمة الرد مش متاحة", "حصة خدمة الذكاء الاصطناعي", "البوت لسه بيتظبط",
+                  "مش قادر أوصل", "provider_unavailable")
+
+
+def _provider_down(text: str) -> bool:
+    return any(marker in (text or "") for marker in _PROVIDER_DOWN)
+
+
+def record(feature: str, sent: str, got: str, ok: bool, note: str = "") -> None:
+    text = " ".join((got or "").split())[:110] or "(مفيش رد)"
+    RESULTS.append((feature, sent[:40], text + (f" — {note}" if note else ""),
+                    "PASS" if ok else "FAIL"))
+
+
+def _last(upd: Upd) -> str:
+    return " ".join(upd.effective_message.sent)
+
+
+async def _run(feature: str, sent: str, coro, check, uid: int = UID) -> None:
+    app = App()
+    ctx = Ctx(app)
+    upd = Upd(uid, sent)
+    try:
+        await coro(upd, ctx)
+    except Exception as exc:  # noqa: BLE001
+        record(feature, sent, f"{type(exc).__name__}: {exc}", False)
+        return
+    got = _last(upd)
+    if _provider_down(got):
+        record(feature, sent, got, True, "SKIP — المزوّد مش متاح")
+        return
+    try:
+        ok, note = check(upd, got)
+    except Exception as exc:  # noqa: BLE001
+        ok, note = False, f"check {type(exc).__name__}"
+    record(feature, sent, got, ok, note)
+
+
+def _has(*needles: str):
+    def _check(upd, got):
+        missing = [n for n in needles if n not in got]
+        return (not missing, "" if not missing else "ناقص: " + ",".join(missing))
+    return _check
+
+
+def _nonempty(upd, got):
+    return (bool(got.strip()), "" if got.strip() else "رد فاضي")
+
+
+async def main() -> int:
+    key = SETTINGS.gemini_api_key or SETTINGS.groq_api_key or SETTINGS.openrouter_api_key
+    if not key:
+        print("SKIP: مفيش مفتاح موديل في البيئة — الفحص الحي لازم مفتاح حقيقي")
+        return 2
+
+    # ---------- مهام محلية (من غير موديل) ----------
+    await _run("وحدات", "حول 5 كلم لمتر",
+               lambda u, c: bot.on_text(u, c), _has("5,000"))
+    await _run("ترجمة", "ترجم للانجليزي صباح الخير",
+               lambda u, c: bot.on_text(u, c), _nonempty)
+    await _run("طقس", "الطقس في القاهرة",
+               lambda u, c: bot.on_text(u, c), _nonempty)
+    await _run("تذكير", "فكرني بكرة 5 أكلم محمد",
+               lambda u, c: bot.on_text(u, c), _nonempty)
+    await _run("معرفتي", "/id", bot.cmd_id, _nonempty)
+    await _run("الملاحظات", "/notes", bot.cmd_notes, _nonempty)
+    await _run("الألعاب", "حجر ورقة مقص",
+               lambda u, c: bot.on_text(u, c), _has("حجر"))
+    if OWNER != UID:
+        await _run("الدعوات", "/invite", bot.cmd_invite, _has("t.me"), uid=OWNER)
+        await _run("الإعدادات", "/settings", bot.cmd_settings, _has("الإعدادات"), uid=OWNER)
+    else:
+        record("الدعوات", "/invite", "SKIP — محتاج SANAD_OWNER_ID", True, "اتخطى")
+        record("الإعدادات", "/settings", "SKIP — محتاج SANAD_OWNER_ID", True, "اتخطى")
+    await _run("الذاكرة", "فاكر عني ايه", bot.cmd_memory, _nonempty)
+
+    # ---------- صور → PDF ----------
+    async def _pdf(upd, ctx):
+        upd.effective_message.photo = [SimpleNamespace(file_id="f1", file_size=len(_img(1)),
+                                                       width=600, height=800)]
+        upd.effective_message.caption = "حوّل الصورة دي PDF"
+        ctx.bot.payload["f1"] = _img(1)
+        await bot.on_file(upd, ctx)
+
+    def _pdf_check(upd, got):
+        docs = upd.effective_message.docs
+        if not docs:
+            return False, "مفيش ملف"
+        name, data = docs[0]
+        return (name.endswith(".pdf") and data[:4] == b"%PDF", f"{len(data)} bytes")
+
+    await _run("صورة → PDF", "حوّل الصورة دي PDF", _pdf, _pdf_check)
+
+    # ---------- مهام بموديل حقيقي ----------
+    await _run("دردشة", "ازيك", bot.on_text, _nonempty)
+    await _run("دفء", "فخور بيك يا حبيبي", bot.on_text,
+               lambda upd, got: (bool(got) and not any(c.isascii() and c.isalpha() for c in got),
+                                 "رد فيه حروف إنجليزية" if any(c.isascii() and c.isalpha() for c in got) else ""))
+    await _run("اسم", "انت مش فاكر اسمي؟", bot.on_text,
+               lambda upd, got: ("•" not in got and "فاكره عنك" not in got, "تقرير ذاكرة"))
+    await _run("هزار", "روح نام يا سند", bot.on_text, _nonempty)
+    await _run("بحث بمصادر", "سعر الدولار النهاردة مقابل الجنيه",
+               lambda u, c: bot._handle_search_chat(u, c, u.effective_message.text),
+               lambda upd, got: ("[" in got and ("http" in got or "المصادر" in got),
+                                 "مفيش مصادر مرقّمة" if "[" not in got else ""))
+
+    print(f"{'الميزة':<14} | {'اتبعت':<26} | {'رجع':<60} | النتيجة")
+    print("-" * 120)
+    for feature, sent, got, status in RESULTS:
+        print(f"{feature:<14} | {sent:<26} | {got:<60} | {status}")
+    failed = [r for r in RESULTS if r[3] == "FAIL"]
+    skipped = [r for r in RESULTS if "SKIP" in r[2]]
+    print(f"\nإجمالي {len(RESULTS)} · نجح {len(RESULTS) - len(failed) - len(skipped)}"
+          f" · فشل {len(failed)} · متخطى {len(skipped)}")
+    return 0 if not failed else 1
+
+
+if __name__ == "__main__":
+    sys.exit(asyncio.run(main()))

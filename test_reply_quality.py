@@ -271,4 +271,36 @@ assert "حقك عليا" in last or "مش هبعتلك" in last, last
 bot.chat = real_chat
 print("PASS: رد إنجليزي على سؤال عربي ما بيوصلش للمستخدم")
 
+# ---------------------------------------------------------------- 12) الشخصية: مفيش تقرير ذاكرة ولا رد بارد
+assert bot._intent("انت مش فاكر اسمي؟") is None, "سؤال عادي مش تقرير ذاكرة"
+assert bot._intent("فاكر اسمي؟") is None
+assert bot._intent("فاكر عني ايه") == "memory"
+assert bot._intent("/memory") == "memory"
+assert bot._intent("بتفتكر عني ايه") == "memory"
+
+rules = bot.chat_system(user_name="مصطفى")
+assert "ممنوع قوايم ولا عناوين" in rules, "قاعدة منع القوايم ناقصة"
+assert "لو قال حاجة حلوة" in rules, "قاعدة الدفء ناقصة"
+assert "ممنوع 🤔" in rules, "قاعدة الإيموجي ناقصة"
+
+assert bot.chat_profile("فخور بيك يا حبيبي 🥺❤️") == "smart", "الكلام الدافي يروح لموديل أقوى"
+cold, info_cold = bot.clean_reply("تسلم يا Mostafa 🤔", "مصطفى", "فخور بيك يا حبيبي 🥺❤️")
+assert "Mostafa" not in cold and "🤔" not in cold and "مصطفى" in cold, cold
+
+# تقرير الذاكرة (لما يتطلب صريح) ما بيعرضش سطور فاضية
+bot.add_message(USER, "user", "فخور بيك يا حبيبي")
+mem = Upd(USER, "فاكر عني ايه")
+asyncio.run(bot.cmd_memory(mem, ctx))
+dump = " ".join(mem.effective_message.sent)
+assert "اللي فاكره عنك" in dump and "مفيش تصحيحات مسجلة" not in dump, dump
+print("PASS: سؤال «فاكر اسمي؟» بيروح رد إنساني، والقايمة بس لما تطلب صريح")
+
+# ---------------------------------------------------------------- 13) مفيش قوايم في الشات
+dump_body = ("اللي فاكره عنك:\n• مفيش تصحيحات مسجلة.\nآخر كلام بينا:\n• انت: فخور بيك\n• أنا: تسلم")
+clean_dump, info_dump = bot.clean_reply(dump_body, "مصطفى", "انت مش فاكر اسمي؟")
+assert "•" not in clean_dump and "اللي فاكره عنك" not in clean_dump, clean_dump
+listed, _ = bot.clean_reply("خطواتك:\n• أول حاجة\n• تاني حاجة", "مصطفى", "اديني خطوات")
+assert "• أول حاجة" in listed, ("لو طلب قايمة تفضل", listed)
+print("PASS: مفيش تقرير ذاكرة ولا قوايم في الشات، والقايمة بتفضل لو طلبها")
+
 print("PASS: السكوت وجودة الرد اتصلحوا")
