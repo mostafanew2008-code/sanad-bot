@@ -2483,6 +2483,29 @@ def _guard_log(guard: str, user_id: int, reply, raw: str) -> None:
                 guard, uid_tag(user_id), model, provider, len(raw or ""), snippet)
 
 
+def _salvage_reply(raw: str, user_name: str | None, prompt: str) -> tuple[str, bool]:
+    """لو التنضيف فضّى الرد: نرجّع اللي الموديل قاله فعلًا (من غير بلاسهولدر ولا تعليمات).
+
+    اعتذار جاهز أسوأ من رد ناقص: المستخدم بيحس إن البوت واقع.
+    """
+    text = _plain(raw or "").strip()
+    if not text:
+        return "", False
+    kept: list[str] = []
+    for line in text.split("\n"):
+        if _PLACEHOLDER_RE.search(line):
+            continue
+        if _PROMPT_MARKERS and any(marker in line for marker in _PROMPT_MARKERS):
+            continue
+        stripped = re.sub(r"^\s*(?:[•\-*]|\d+\s*[.)]|[١-٩]\s*[.)])\s*", "", line).strip()
+        if stripped:
+            kept.append(stripped)
+    out = " ".join(kept).strip()
+    if not any(ch.isalpha() for ch in out):
+        return "", False
+    return out[:1500], True
+
+
 def _prompt_echo(body: str, system: str) -> bool:
     """هل الرد فيه جملة من تعليمات النظام؟ (حرفيًا أو من العلامات المعروفة)"""
     text = (body or "").strip()
@@ -4797,7 +4820,11 @@ async def _answer(update: Update, context: ContextTypes.DEFAULT_TYPE, system: st
             except Exception as exc:  # noqa: BLE001
                 log.info("SANAD_REPLY retry_failed %s", type(exc).__name__)
         if _clean["mostly_latin"] and not latin_ok:
-            body = "حقك عليا، مش قادر أرد على ده بالعربي دلوقتي. قولي تاني بطريقة تانية."
+            # محاولة العربية فشلت: بنبعت اللي الموديل قاله فعلًا بدل اعتذار جاهز
+            body, _salvaged = _salvage_reply(raw_reply, getattr(user, "first_name", None), prompt)
+            if _salvaged:
+                log.warning("SANAD_REPLY salvage_latin u=%s", uid_tag(user.id))
+                _clean["mostly_latin"] = False
         body, _echoed = _strip_prompt_echo(body, system)
         if _echoed:
             # الرد كان فيه كلام من التعليمات: محاولة واحدة تانية بكلامه هو
@@ -4818,7 +4845,10 @@ async def _answer(update: Update, context: ContextTypes.DEFAULT_TYPE, system: st
             except Exception as exc:  # noqa: BLE001
                 log.info("SANAD_REPLY echo_retry_failed %s", type(exc).__name__)
             if not body or _prompt_echo(body, system):
-                body = "معلش، لخبطت في الرد. قولي تاني وأنا أرد عليك عدل."
+                body, _salvaged = _salvage_reply(raw_reply, getattr(user, "first_name", None),
+                                                 prompt)
+                if not _salvaged:
+                    body = "معلش، لخبطت في الرد. قولي تاني وأنا أرد عليك عدل."
                 _clean["removed"] = False
         if ((_clean.get("reason") == "bullets" or (not body and _clean["removed"]))
                 and mode == "chat" and not latin_ok):
@@ -4838,6 +4868,11 @@ async def _answer(update: Update, context: ContextTypes.DEFAULT_TYPE, system: st
                     body, _clean = again_body, again_clean
             except Exception as exc:  # noqa: BLE001
                 log.info("SANAD_REPLY list_retry_failed %s", type(exc).__name__)
+        if not body:
+            body, _salvaged = _salvage_reply(raw_reply, getattr(user, "first_name", None), prompt)
+            if _salvaged:
+                log.warning("SANAD_REPLY salvage_empty u=%s reason=%s",
+                            uid_tag(user.id), _clean.get("reason"))
         if not body or (_clean["removed"] and len(body) < 15):
             body = ("مش هبعتلك نص فيه مكان فاضي أو رابط مش موجود. "
                     "قولي اللي محتاجه بالظبط وأنا أعمله.")

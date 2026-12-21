@@ -266,10 +266,12 @@ bot.chat = _latin_chat
 upd = Upd(USER, "بحبك")
 asyncio.run(bot._answer(upd, ctx, bot.chat_system(user_name="مصطفى"), "بحبك"))
 last = upd.effective_message.sent[-1]
-assert not any(c.isascii() and c.isalpha() for c in last), ("رد إنجليزي اتسرب", last)
-assert "حقك عليا" in last or "مش هبعتلك" in last, last
+# القاعدة الجديدة: محاولة عربي الأول، ولو الموديل رفض، بنبعت الرد الحقيقي بدل اعتذار جاهز
+assert "حقك عليا" not in last, ("اعتذار جاهز بدل رد", last)
+assert last.strip(), "رد فاضي"
+assert "Let's adapt" in last, last      # الرد الحقيقي بيوصل، مش اعتذار
 bot.chat = real_chat
-print("PASS: رد إنجليزي على سؤال عربي ما بيوصلش للمستخدم")
+print("PASS: الرد الإنجليزي بيتحاول عربي، ولو رفض بيوصل الرد الحقيقي مش اعتذار")
 
 # ---------------------------------------------------------------- 12) الشخصية: مفيش تقرير ذاكرة ولا رد بارد
 assert bot._intent("انت مش فاكر اسمي؟") is None, "سؤال عادي مش تقرير ذاكرة"

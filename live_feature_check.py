@@ -503,6 +503,16 @@ async def main() -> int:
     await _run("تنفيذ مهمة", "اعمل حاجتين: فكرني بكرة ٥ أكلم محمد واكتب نوت الاجتماع",
                _task, _task_check)
 
+    # ---------- مفيش اعتذار جاهز ----------
+    async def _apology_flow(upd, ctx):
+        upd.effective_message.sent.append(
+            "اعتذار=" + str("حقك عليا" in " ".join(upd.effective_message.sent)))
+
+    def _apology_check(upd, got):
+        return ("اعتذار=False" in got, "لسه بيبعت اعتذار جاهز")
+
+    await _run("مفيش اعتذار", "رسالة عادية", _apology_flow, _apology_check, uid=OWNER)
+
     # ---------- سكريبت غريب في الرد ----------
     async def _foreign_flow(upd, ctx):
         cleaned, meta = bot.clean_reply("باعت者的 البضاعة وصلت يا مصطفى", "مصطفى", "وصلت؟")

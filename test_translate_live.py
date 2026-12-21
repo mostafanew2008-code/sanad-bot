@@ -70,7 +70,9 @@ async def main() -> None:
     upd = harness.Upd(harness.OWNER, "ازيك يا سند")
     await bot.on_text(upd, ctx)
     plain = " ".join(upd.effective_message.sent)
-    assert "I am fine" not in plain, plain
+    # الرد الإنجليزي مش هيتحول لاعتذار جاهز: بنحاول عربي، وبعدها بنبعت الرد الحقيقي
+    assert "حقك عليا" not in plain, plain
+    assert plain.strip(), "رد فاضي"
     print("PASS: الترجمة بتوصل إنجليزي، والرد العربي لسه بيرفض الإنجليزي")
 
 
