@@ -674,6 +674,27 @@ def translate_payload(text: str) -> str:
 def explain_system() -> str:
     return EXPLAIN_SYSTEM
 
+# مسألة مصوّرة: خطوات مرقّمة، والجواب الأخير واضح
+SOLVE_PHOTO_SYSTEM = """انت مدرّس مصري بتحل مسائل الطالب خطوة خطوة.
+قواعد صارمة:
+- اقرا المسألة من الصورة الأول. لو الأرقام أو الرموز مش واضحة، قول بصراحة إيه اللي مش واضح ومتخمّنش.
+- اكتب الحل في خطوات مرقّمة (١، ٢، ٣…)، كل خطوة سطر واحد: إيه اللي عملته وليه.
+- استخدم رموز رياضية عادية (= ، + ، × ، ÷ ، س، ص) والأرقام زي ما هي في المسألة.
+- في الآخر سطر لوحده: «الإجابة: …» بالنتيجة النهائية بس.
+- ممنوع شرح زيادة أو كلام عن نفسك، وممنوع خطوات من غير سبب."""
+
+_SOLVE_RE = re.compile(r"(?:^|[\s،,.!؟?])(?:و|ف|ب)?(?:احل|أحل|حل|حلها|حلّها|حللي|"
+                       r"مسألة|مساله|المسألة|solve)(?:[\s،,.!؟?]|$)", re.I)
+
+
+def wants_solve(text: str) -> bool:
+    """«حل المسألة» / «احل دي» — مش أي كلمة فيها «حل» زي «حلو»."""
+    low = (text or "").strip()
+    if not low:
+        return False
+    return bool(_SOLVE_RE.search(low))
+
+
 # ======================================================================
 # من py
 # ======================================================================
@@ -2508,7 +2529,8 @@ def _latin_heavy(text: str) -> bool:
 
 
 def clean_reply(body: str, user_name: str | None = None,
-                source_text: str = "", latin_ok: bool = False) -> tuple[str, dict]:
+                source_text: str = "", latin_ok: bool = False,
+                keep_lists: bool = False) -> tuple[str, dict]:
     """ينضّف الرد: بلاسهولدر، إنجليزي مسرّب، اسم لاتيني، إيموجي غريب، وكلمة معلّقة.
 
     بيرجع (النص، {"removed": bool, "mostly_latin": bool}).
@@ -2516,7 +2538,8 @@ def clean_reply(body: str, user_name: str | None = None,
     removed = False
     reasons: list[str] = []
     user_arabic = bool(_ARABIC_RE.search(source_text or ""))
-    asked_for_list = bool(re.search(r"(قايمة|قائمة|لستة|نقط|خطوات|list|steps)", source_text or "", re.I))
+    asked_for_list = keep_lists or bool(
+        re.search(r"(قايمة|قائمة|لستة|نقط|خطوات|list|steps)", source_text or "", re.I))
     out_lines: list[str] = []
     for line in (body or "").split("\n"):
         if _PLACEHOLDER_RE.search(line):
@@ -4620,7 +4643,8 @@ async def _answer(update: Update, context: ContextTypes.DEFAULT_TYPE, system: st
                   prompt: str, attachments: list[Attachment] | None = None,
                   max_tokens: int = 400, remember: str | None = None,
                   suffix: str = "", mode: str = "chat", deliberate: bool = False,
-                  model_profile: str = "auto", latin_ok: bool = False) -> str | None:
+                  model_profile: str = "auto", latin_ok: bool = False,
+                  keep_lists: bool = False) -> str | None:
     """القلب المشترك: يبعت للموديل، يحفظ في الذاكرة، ويرد على المستخدم."""
     settings = _settings(context)
     message = update.effective_message
@@ -4712,7 +4736,7 @@ async def _answer(update: Update, context: ContextTypes.DEFAULT_TYPE, system: st
         raw_reply = reply.text or ""      # الخام قبل أي تنضيف — للتسجيل بس
         body = _voice_text(reply.text, want_transcript=_wants_transcript(prompt)) if mode == "voice" else _plain(reply.text)
         body, _clean = clean_reply(body, getattr(user, "first_name", None), prompt,
-                                   latin_ok=latin_ok)
+                                   latin_ok=latin_ok, keep_lists=keep_lists)
         if _clean["removed"]:
             log.warning("SANAD_REPLY cleaned u=%s", uid_tag(user.id))
         if _clean["mostly_latin"] and mode == "chat" and not latin_ok:
@@ -4727,7 +4751,8 @@ async def _answer(update: Update, context: ContextTypes.DEFAULT_TYPE, system: st
                                    deliberate=deliberate, profile=model_profile)
                 retry_body = _plain(retry.text)
                 retry_body, _retry_clean = clean_reply(
-                    retry_body, getattr(user, "first_name", None), prompt)
+                    retry_body, getattr(user, "first_name", None), prompt,
+                    keep_lists=keep_lists)
                 if retry_body and not _retry_clean["mostly_latin"]:
                     body, _clean = retry_body, _retry_clean
             except Exception as exc:  # noqa: BLE001
@@ -4747,7 +4772,7 @@ async def _answer(update: Update, context: ContextTypes.DEFAULT_TYPE, system: st
                                    deliberate=deliberate, profile=model_profile)
                 fixed_body, fixed_clean = clean_reply(
                     _plain(fixed.text), getattr(user, "first_name", None), prompt,
-                    latin_ok=latin_ok)
+                    latin_ok=latin_ok, keep_lists=keep_lists)
                 fixed_body, fixed_echo = _strip_prompt_echo(fixed_body, system)
                 if fixed_body and not fixed_echo:
                     body, _clean = fixed_body, fixed_clean
@@ -4768,7 +4793,8 @@ async def _answer(update: Update, context: ContextTypes.DEFAULT_TYPE, system: st
                                    attachments=attachments, max_tokens=min(max_tokens, 300),
                                    deliberate=False, profile=model_profile)
                 again_body, again_clean = clean_reply(
-                    _plain(again.text), getattr(user, "first_name", None), prompt)
+                    _plain(again.text), getattr(user, "first_name", None), prompt,
+                    keep_lists=keep_lists)
                 if again_body and not again_clean["removed"]:
                     body, _clean = again_body, again_clean
             except Exception as exc:  # noqa: BLE001
@@ -8470,6 +8496,17 @@ async def _handle_file_payload(update, context, data: bytes, mime: str, name: st
     bump(user.id, "files")
 
     if mime.startswith("image/"):
+        if caption and wants_solve(caption):
+            await _answer(
+                update, context, SOLVE_PHOTO_SYSTEM,
+                "دي صورة مسألة. حلها خطوة خطوة زي ما اتفقنا."
+                + (f"\nالطالب كتب معاها: {caption}" if caption else ""),
+                attachments=[Attachment(mime, data)],
+                max_tokens=1600, remember="(حل مسألة من صورة)", mode="photo",
+                keep_lists=True,
+            )
+            log.info("SANAD_SOLVE chars_caption=%d", len(caption))
+            return
         if caption and (wants_study_pack(caption) or wants_study(caption)
                         or school_route(caption) is not None
                         or any(h in caption for h in ("كروت", "امتحان", "امتحني", "اختبرني"))):

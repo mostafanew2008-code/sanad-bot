@@ -388,6 +388,18 @@ async def main() -> int:
 
     await _run("PDF ممسوح", "ملف ملزمة صفحاته صور", _scan_flow, _scan_check, uid=OWNER)
 
+    # ---------- مسألة من صورة ----------
+    async def _solve_flow(upd, ctx):
+        upd.effective_message.caption = "حل المسألة"
+        await bot._handle_file_payload(upd, ctx, _img(2), "image/jpeg", "problem.jpg",
+                                      SETTINGS)
+
+    def _solve_check(upd, got):
+        need = [n for n in ("الإجابة", "=") if n not in got]
+        return (not need, "" if not need else "ناقص: " + ",".join(need))
+
+    await _run("حل مسألة", "صورة مسألة + حل المسألة", _solve_flow, _solve_check, uid=OWNER)
+
     # ---------- محاضرة: تقطيع الصوت ----------
     async def _lecture_flow_check(upd, ctx):
         import subprocess as _sp
