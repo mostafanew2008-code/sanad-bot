@@ -420,6 +420,20 @@ async def main() -> int:
 
     await _run("ملزمة", "ملف ملزمة فيزياء", _study_flow, _study_check, uid=OWNER)
 
+    # ---------- كروت المراجعة ----------
+    async def _review_flow(upd, ctx):
+        pack = bot.lesson_save(OWNER, "فيزياء", "ملخص", ["قسم"])
+        bot.review_save(OWNER, pack, [{"q": "إيه تعريف الحرارة؟", "a": "شكل من أشكال الطاقة"},
+                                      {"q": "إيه وحدة الضغط؟", "a": "الباسكال"}])
+        ctx.args = []
+        await bot.cmd_review(upd, ctx)
+
+    def _review_check(upd, got):
+        need = [n for n in ("مراجعة النهاردة", "الحرارة", "answers") if n not in got]
+        return (not need, "" if not need else "ناقص: " + ",".join(need))
+
+    await _run("كروت مراجعة", "/review", _review_flow, _review_check, uid=OWNER)
+
     # ---------- تنفيذ مهمة ----------
     async def _task(upd, ctx):
         await bot.on_text(upd, ctx)

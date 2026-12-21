@@ -844,6 +844,20 @@ def init(data_dir: str) -> None:
             );
 
             -- الانضمام بالدعوات: الكود بيتحفظ hash بس، مفيش كود صريح في القاعدة
+            -- كروت مراجعة: أسئلة من الملازم بتتفتح كل يومين
+            CREATE TABLE IF NOT EXISTS review_cards (
+                id         INTEGER PRIMARY KEY AUTOINCREMENT,
+                owner_id   INTEGER NOT NULL,
+                pack_id    INTEGER,
+                question   TEXT NOT NULL,
+                answer     TEXT NOT NULL,
+                due_at     TEXT NOT NULL,
+                box        INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_review_due ON review_cards(owner_id, due_at);
+
             -- ملازم: النص والأقسام والأسئلة بتتخزن عشان المراجعة والمكتبة بعدين
             CREATE TABLE IF NOT EXISTS lesson_packs (
                 id         INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -13521,11 +13535,146 @@ async def _lesson_pack(update: Update, context: ContextTypes.DEFAULT_TYPE, text:
         await _send(message, "مقدرتش أطلع الملخص دلوقتي. جرّب تبعتها تاني بعد شوية.")
         return True
     pack_id = lesson_save(user.id, title or (source or "ملزمة"), summary, sections, source=source)
-    await _send(message, f"حفظت الملزمة (#{pack_id}) عشان ترجع لها في المراجعة. "
-                         "اكتب /lesson تشوف اللي عندك.")
+    made_cards = await review_make_cards(update, context, user.id, pack_id, text)
+    tail = (f"وعملتلك {_ar_num(made_cards)} كروت مراجعة، اكتب /review تبدأ بيها."
+            if made_cards else "اكتب /lesson تشوف اللي عندك.")
+    await _send(message, f"حفظت الملزمة (#{pack_id}). " + tail)
     log.info("SANAD_STUDY pack=%s sections=%s made=%s chars=%s",
              pack_id, len(sections), made, len(text))
     return True
+
+
+# ======================================================================
+# كروت مراجعة: من أسئلة ملازمه، بتتفتح كل يوم
+# ======================================================================
+
+REVIEW_CARDS_SYSTEM = """من النص اللي هيوصلك اطلع أسئلة مراجعة.
+ردّك JSON بس، بالشكل ده:
+{"cards": [{"q": "السؤال", "a": "الإجابة في سطر"}]}
+قواعد: ٥ أسئلة كتير، من النص بس، كل سؤال له إجابة قصيرة واضحة، ومفيش أي كلام حوالين الJSON."""
+REVIEW_PER_RUN = 5
+REVIEW_INTERVAL_DAYS = 2
+_REVIEW_PENDING: dict[int, list[int]] = {}
+
+
+def review_parse_cards(text: str) -> list[dict]:
+    """يقرا JSON الكروت بهدوء — لو الموديل لفّ حواليه بكلام، بنطلّع أول {…}."""
+    raw = (text or "").strip()
+    if not raw:
+        return []
+    start, end = raw.find("{"), raw.rfind("}")
+    if start == -1 or end <= start:
+        return []
+    try:
+        data = json.loads(raw[start:end + 1])
+    except Exception:  # noqa: BLE001
+        return []
+    out = []
+    for item in (data.get("cards") or [])[:10]:
+        if not isinstance(item, dict):
+            continue
+        question = str(item.get("q") or "").strip()
+        answer = str(item.get("a") or "").strip()
+        if len(question) > 8 and answer:
+            out.append({"q": question[:300], "a": answer[:400]})
+    return out
+
+
+def review_save(owner_id: int, pack_id: int, cards: list[dict]) -> int:
+    if not cards:
+        return 0
+    made = 0
+    with _lock:
+        for card in cards:
+            _db().execute(
+                "INSERT INTO review_cards(owner_id, pack_id, question, answer, due_at,"
+                " box, created_at) VALUES(?,?,?,?,?,0,?)",
+                (int(owner_id), int(pack_id or 0), card["q"], card["a"], now_iso(), now_iso()))
+            made += 1
+        _db().commit()
+    return made
+
+
+def review_due(owner_id: int, limit: int = REVIEW_PER_RUN) -> list[dict]:
+    """كروت مستحقة النهاردة: الأقدم أول، والجديد اللي لسه مااتذاكرش."""
+    with _lock:
+        rows = _db().execute(
+            "SELECT * FROM review_cards WHERE owner_id = ? AND due_at <= ?"
+            " ORDER BY box, id LIMIT ?", (int(owner_id), now_iso(), int(limit))).fetchall()
+    return [dict(r) for r in rows]
+
+
+def review_mark(owner_id: int, card_ids: list[int], days: int = REVIEW_INTERVAL_DAYS) -> None:
+    due = _invite_iso(time.time() + max(1, int(days)) * 86400)
+    with _lock:
+        for card_id in card_ids:
+            _db().execute("UPDATE review_cards SET due_at = ?, box = box + 1"
+                          " WHERE id = ? AND owner_id = ?", (due, int(card_id), int(owner_id)))
+        _db().commit()
+
+
+def review_count(owner_id: int) -> int:
+    with _lock:
+        row = _db().execute("SELECT COUNT(*) FROM review_cards WHERE owner_id = ?",
+                            (int(owner_id),)).fetchone()
+    return int(row[0] if row else 0)
+
+
+async def review_make_cards(update: Update, context: ContextTypes.DEFAULT_TYPE,
+                            owner_id: int, pack_id: int, text: str) -> int:
+    """يطلع كروت من نص الملزمة ويحفظها. بيرجع عدد الكروت."""
+    settings = _settings(context)
+    try:
+        reply = await chat(settings, REVIEW_CARDS_SYSTEM, [],
+                           f"نص الملزمة:\\n{text[:6000]}", max_tokens=700, profile="smart")
+    except Exception as exc:  # noqa: BLE001
+        log.warning("SANAD_REVIEW cards_failed %s", type(exc).__name__)
+        return 0
+    cards = review_parse_cards(_plain(reply.text))
+    return review_save(owner_id, pack_id, cards)
+
+
+async def cmd_review(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """«/review» — كروت النهاردة، و«/review answers» — الإجابات."""
+    message = update.effective_message
+    user = update.effective_user
+    args = [a.strip().casefold() for a in (context.args or []) if a.strip()]
+    if args and args[0] in ("answers", "اجابات", "الإجابات", "الاجابات", "حل"):
+        ids = _REVIEW_PENDING.pop(user.id, [])
+        if not ids:
+            await _send(message, "مفيش كروت مفتوحة. اكتب /review الأول.")
+            return
+        with _lock:
+            rows = _db().execute(
+                "SELECT * FROM review_cards WHERE owner_id = ? AND id IN (%s)"
+                % ",".join("?" * len(ids)), [int(user.id)] + [int(i) for i in ids]).fetchall()
+        if not rows:
+            await _send(message, "الكروت دي مش موجودة. اكتب /review تاني.")
+            return
+        lines = ["الإجابات:"]
+        for index, row in enumerate(rows, 1):
+            lines.append(f"{_ar_num(index)}. {row['answer']}")
+        review_mark(user.id, [int(row["id"]) for row in rows])
+        lines.append("(رجعتها لك بعد يومين — لو عايز تراجع تاني دلوقتي اكتب /review.)")
+        await _send(message, "\n".join(lines)[:3800])
+        log.info("SANAD_REVIEW answers n=%s user=%s", len(rows), uid_tag(user.id))
+        return
+
+    due = review_due(user.id)
+    total = review_count(user.id)
+    if not due:
+        if total:
+            await _send(message, "مفيش كروت مستحقة النهاردة. اللي عندك بيتفتح تاني بعد يومين.")
+        else:
+            await _send(message, "مفيش كروت لسه. ابعت ملزمة أو محاضرة وأنا أطلعلك أسئلة مراجعة منها.")
+        return
+    lines = [f"مراجعة النهاردة ({_ar_num(len(due))} كروت):"]
+    for index, card in enumerate(due, 1):
+        lines.append(f"{_ar_num(index)}. {card['question']}")
+    lines.append("جاوب الأول، وبعدين اكتب /review answers تشوف الإجابات.")
+    _REVIEW_PENDING[user.id] = [int(card["id"]) for card in due]
+    await _send(message, "\n".join(lines)[:3800])
+    log.info("SANAD_REVIEW due n=%s user=%s", len(due), uid_tag(user.id))
 
 
 async def cmd_lesson(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -14053,6 +14202,7 @@ def register(app: Application) -> None:
     app.add_handler(CommandHandler("devreject", cmd_devreject))
     app.add_handler(CommandHandler("video", cmd_video))
     app.add_handler(CommandHandler("lesson", cmd_lesson))
+    app.add_handler(CommandHandler("review", cmd_review))
     app.add_handler(CommandHandler("pos", cmd_pos))
     app.add_handler(CommandHandler("exam", cmd_exam))
     app.add_handler(CommandHandler("say", cmd_say))
