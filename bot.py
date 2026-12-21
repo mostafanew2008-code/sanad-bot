@@ -197,6 +197,9 @@ class Settings:
     cooldown_seconds: int
     max_input_chars: int
     max_file_mb: int
+    image_pdf_max_pages: int
+    image_pdf_debounce_ms: int
+    image_pdf_max_mb: int
     max_voice_seconds: int
 
     # --- مميزات ---
@@ -275,6 +278,9 @@ def load() -> Settings:
         # ١٤ ميجا هي سقف الحمولة اللي بتتبعت للموديل كـinline data؛
         # الفحصين (المرفق والحمولة) بيستخدموا نفس الرقم عشان الرسالة تبقى واحدة.
         max_file_mb=_int("MAX_FILE_MB", 18),
+        image_pdf_max_pages=_int("IMAGE_PDF_MAX_PAGES", IMAGE_PDF_MAX_PAGES),
+        image_pdf_debounce_ms=_int("IMAGE_PDF_DEBOUNCE_MS", 2000),
+        image_pdf_max_mb=_int("IMAGE_PDF_MAX_MB", 30),
         max_voice_seconds=max(1, min(60, _int("MAX_VOICE_SECONDS", 60))),
         enable_search=_bool("ENABLE_SEARCH", True),
         enable_video=_bool("ENABLE_VIDEO", False),
@@ -312,6 +318,13 @@ def today_ar() -> str:
 
 
 CHAT_SYSTEM = """انت «سند»، مساعد على تيليجرام. صاحبك مصري.
+
+قواعد صارمة للرد (أي واحدة تتكسر = رد غلط):
+- جاوب على اللي اتطلب بس. ممنوع تقترح خطة نشر أو تسويق أو «انشر ده النهاردة» أو أي خطوة زيادة من نفسك.
+- ممنوع أي مكان فاضي أو بلاسهولدر زي [رابط الدعوة هنا] أو [اسم] أو <link>. لو مش معاك الرابط أو المعلومة، قول إنك مش معاك بدل ما تحط مكان فاضي.
+- نادي اللي بتكلمه باسمه اللي فوق بس. ممنوع تناديه بأي اسم تاني، وممنوع تفتكر اسم حد تاني من كلام قديم.
+- متعرّفش نفسك من نفسك ولا تقول «صاحبك اللي في جيبك» أو أي وصف دعائي من غير ما يتطلب.
+- لو اللي بتكلمه بيهزر أو بيداعبك (زي «روح نام يا سند»)، ردّ قصير بنفس الروح، مفهوم، وله علاقة باللي قاله. ممنوع جملة جاهزة أو حكمة أو مثل أو رد مش له علاقة بالكلام. لو الهزار مش مفهوم، قول «مش فاهمها» واسأله يقصد إيه.
 
 - اتكلم عامية مصرية بس، زي الصاحب. ممنوع فصحى رسمية وممنوع أسلوب روبوت.
 - اللغة = لغة اللي بيكلمك: لو كتب إنجليزي رد إنجليزي بنفس القصر والوضوح (مش ترجمة حرفية للعامية)، ولو كتب عربي رد عامية مصرية. ممنوع تخلط لغتين في نفس الرد، وممنوع ترد عربي على حد كتب إنجليزي.
@@ -2355,12 +2368,60 @@ def model_plan(settings: Settings, profile: str = "auto") -> tuple[str, ...]:
     return chain
 
 
+_PLACEHOLDER_RE = re.compile(
+    r"\[[^\]\n]*(?:هنا|رابط|لينك|ضع|حط|اسم|رقم)[^\]\n]*\]"
+    r"|<[^>\n]*(?:link|url|رابط)[^>\n]*>"
+    r"|\{\{[^}\n]*\}\}"
+    r"|\b(?:INSERT|YOUR_LINK|XXX+)\b", re.IGNORECASE)
+
+
+def clean_reply(body: str, user_name: str | None = None) -> tuple[str, bool]:
+    """يشيل أي بلاسهولدر من الرد، ويصلّح النداء باسم غلط. بيرجع (النص، اتشال حاجة؟)."""
+    removed = False
+    kept: list[str] = []
+    for line in (body or "").split("\n"):
+        if _PLACEHOLDER_RE.search(line):
+            removed = True
+            continue
+        kept.append(line)
+    out = "\n".join(kept).strip()
+    if user_name:
+        want = _flat(user_name)
+
+        def _fix(match: re.Match) -> str:
+            name = match.group(1).strip(" ،,.!؟?")
+            return match.group(0) if _flat(name) == want else f"يا {user_name}"
+
+        out = re.sub(r"(?<!\w)يا\s+([^\s،,.!؟?]+)", _fix, out)
+    return out, removed
+
+
+# الهزار والكلام الغريب بس هو اللي بيروح للموديل الأقوى.
+# التحية العادية («ازيك»، «صباح الخير») تفضل على السريع زي ما اتطلب.
+_CASUAL_WORDS = ("روح نام", "نام يا", "انت غبي", "انت عبيط", "بتهزر", "نكتة", "ضحكتني",
+                 "بحبك", "وحشتني", "كسلان", "زهقت", "مش قادر", "انت مين", "بتعمل ايه",
+                 "قولي حاجة", "هزر معايا", "ضحكني", "عبيط", "مجنون")
+
+
+def _casual_chat(text: str) -> bool:
+    """كلام هزار/دردشة — محتاج موديل بيفهم النكتة، مش واحد بيرد بجملة جاهزة."""
+    low = (text or "").strip().casefold()
+    if not low or len(low) > 120:
+        return False
+    if any(w.casefold() in low for w in DELIVERABLE_WORDS):
+        return False
+    return any(w.casefold() in low for w in _CASUAL_WORDS)
+
+
 def chat_profile(text: str, deliberate: bool = False) -> str:
     """المهمة دي محتاجة موديل سريع ولا أقوى؟"""
     if deliberate:
         return "smart"
     text = text or ""
     if len(text) > 600 or _deep_question(text):
+        return "smart"
+    if _casual_chat(text):
+        # الدردشة والهزار أول تجربة ظهر فيها رد غلط من الموديل الصغير
         return "smart"
     if _short_chat(text):
         return "fast"
@@ -3220,6 +3281,8 @@ async def build_video(script: dict, workdir: Path,
 log = logging.getLogger("sanad.handlers")
 
 _last_seen: dict[int, float] = {}
+_last_album_start: dict[int, float] = {}
+_COOLDOWN_NOTICE_AT: dict[int, float] = {}
 _user_locks: dict[int, asyncio.Lock] = {}
 _video_lock = asyncio.Lock()
 
@@ -3578,9 +3641,33 @@ async def _gate(update: Update, context: ContextTypes.DEFAULT_TYPE, requires_mod
         )
         return False
 
+    # صور الألبوم بتوصل ورا بعضها في أقل من تانية، والكولداون كان بيرمي كل
+    # صورة بعد الأولى بصمت فالألبوم ينزل ناقص. الحل مش إلغاء الخنق: بنسمح
+    # بتكملة ألبوم بدأ خلاص، وبنخنق بداية ألبوم جديد بنفس الكولداون.
+    group_id = getattr(message, "media_group_id", None)
+    if group_id:
+        album_key = (int(getattr(update.effective_chat, "id", 0)), str(group_id))
+        if album_key in _IMAGE_PDF_ALBUMS:
+            return True
+        started = time.monotonic()
+        if started - _last_album_start.get(int(user.id), 0.0) < settings.cooldown_seconds:
+            return False
+        _last_album_start[int(user.id)] = started
+        return True
+
     now = time.monotonic()
     last = _last_seen.get(user.id, 0.0)
     if now - last < settings.cooldown_seconds:
+        # السكوت هنا كان بيبان كإن البوت وقع. بنقولها مرة واحدة في الدقيقة بس.
+        # مهم: من غير القيمة الافتراضية، أول دقيقة بعد تشغيل السيرفر كان
+        # time.monotonic صغير فالإشعار بيتكبس. الغياب = لسه مفيش إشعار.
+        _last_notice = _COOLDOWN_NOTICE_AT.get(int(user.id))
+        if _last_notice is None or now - _last_notice >= 60:
+            _COOLDOWN_NOTICE_AT[int(user.id)] = now
+            try:
+                await _send(message, "ثانية واحدة وأنا أرد 🙏")
+            except Exception as exc:  # noqa: BLE001
+                log.info("SANAD_COOLDOWN notice_failed %s", type(exc).__name__)
         return False
     _last_seen[user.id] = now
     return True
@@ -4355,7 +4442,7 @@ async def _answer(update: Update, context: ContextTypes.DEFAULT_TYPE, system: st
     short_chat = mode == "chat" and not attachments and _short_chat(prompt)
     if short_chat:
         old = []
-        max_tokens = min(max_tokens, 140)
+        max_tokens = min(max_tokens, 400)
     if profile:
         # اللي اتعلمناه عن الشخص (تصحيحات، طريقة كلام، شغل) بيتحط قبل أي رد
         system = system + mem_profile_block(profile)
@@ -4412,6 +4499,12 @@ async def _answer(update: Update, context: ContextTypes.DEFAULT_TYPE, system: st
 
     try:
         body = _voice_text(reply.text, want_transcript=_wants_transcript(prompt)) if mode == "voice" else _plain(reply.text)
+        body, _ph_removed = clean_reply(body, getattr(user, "first_name", None))
+        if _ph_removed:
+            log.warning("SANAD_REPLY placeholder_removed u=%s", uid_tag(user.id))
+        if not body or (_ph_removed and len(body) < 15):
+            body = ("مش هبعتلك نص فيه مكان فاضي أو رابط مش موجود. "
+                    "قولي اللي محتاجه بالظبط وأنا أعمله.")
     except (ValueError, LLMError, TypeError, AttributeError):
         await _send(message, "الرد على الفويس ماطلعش كامل. جرّب تسجيل أقصر وواضح.")
         return None
@@ -5022,6 +5115,21 @@ def invite_role(settings: Settings, user_id: int) -> str | None:
     return None
 
 
+def _invite_quota_line_for(settings: Settings, user_id: int, member_left: int) -> str:
+    """سطر واحد بيقول الحقيقة: المالك مفتوح، الأدمن بحدّه، والعضو بحصته."""
+    role = invite_role(settings, int(user_id))
+    if role == "owner":
+        return "انت صاحب سند — مفيش حد على عدد دعواتك."
+    if role == "admin":
+        quota = int(settings.invite_quota)
+        if quota > 0:
+            live = _invite_live_count(_db(), _invite_stamp(), int(user_id))
+            return (f"انت أدمن مسموح له بالدعوات — عندك {_ar_num(live)} من "
+                    f"{_ar_num(quota)} دعوة شغالة.")
+        return "انت أدمن مسموح له بالدعوات — مفيش حد على عدد دعواتك."
+    return f"الباقي لك: {member_left} من {INVITE_MEMBER_QUOTA}."
+
+
 def _invite_quota_line(*, role: str, max_uses: int, admin_quota: int = 0,
                        admin_live: int = 0) -> str:
     """سطر واحد بيوصف الدور الحقيقي والحد الحقيقي — من غير ما يخلط أرقام بعض.
@@ -5100,12 +5208,13 @@ async def cmd_links(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     rows = [r for r in member_links(user.id) if not r["revoked_at"]]
     left = member_links_left(user.id)
     used_total = sum(int(r["used_count"]) for r in rows)
+    quota_line = _invite_quota_line_for(settings, user.id, left)
     if not rows:
         await _send(message, f"لسه معملتش لينكات. اكتب /invite وهطلعلك لينك جاهز للنسخ.\n"
-                             f"الباقي لك: {left} من {INVITE_MEMBER_QUOTA}.")
+                             f"{quota_line}")
         return
     lines = [f"لينكاتك: {len(rows)} شغالة، دخل بيهم {used_total}.",
-             f"الباقي لك: {left} من {INVITE_MEMBER_QUOTA}."]
+             quota_line]
     for r in rows[:10]:
         code_note = "اتستخدم" if int(r["used_count"]) >= int(r["max_uses"]) else "متاح"
         lines.append(f"• #{r['id']} — {code_note}، ينتهي {str(r['expires_at'])[:10]}")
@@ -5930,6 +6039,10 @@ async def _broadcast_step(update: Update, context: ContextTypes.DEFAULT_TYPE, te
         await _send(message, f"ماشي، ببعت لـ {total}…")
         sent, failed = await _run_broadcast(context.application, ids, state.get("text", ""))
         log.info("SANAD_BROADCAST owner=sent sent=%d failed=%d total=%d", sent, failed, total)
+        if total <= 0:
+            # تقرير داخلي بصفر مستخدمين ملوش لازمة في شات المستخدم
+            log.info("SANAD_BROADCAST report_skipped reason=empty_audience")
+            return
         await _send(message, f"تم البث: وصلت لـ {sent}، فشلت مع {failed}، من إجمالي {total}.")
 
 
@@ -6863,6 +6976,10 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             and _is_owner(settings, user.id):
         await _broadcast_step(update, context, text)
         return
+    if len(text) <= 1 or not re.search(r"[\w\u0600-\u06ff]", text):
+        # نقطة أو حرف واحد: مش سكوت، بنسأل توضيح
+        await _send(message, "مش فاهم قصدك، وضّحلي 🙏")
+        return
     if len(text) > settings.max_input_chars:
         await _send(message, f"الرسالة طويلة أوي. قسّمها وأبعتلي الجزء اللي محتاجه (لحد {settings.max_input_chars} حرف).")
         return
@@ -7444,7 +7561,8 @@ async def _handle_search_chat(update: Update, context: ContextTypes.DEFAULT_TYPE
     user = update.effective_user
     used = usage(user.id)
     if not settings.enable_search or used["searches"] >= settings.daily_search_limit:
-        await _answer(update, context, chat_system(user_name=user.first_name, extra=persona_style(user.id)), text)
+        await _answer(update, context, chat_system(user_name=user.first_name, extra=persona_style(user.id)),
+                      text, suffix="الرد ده من معرفتي من غير بحث حديث — ممكن يكون فيه حاجة قديمة، وأنا مش متأكد منها ١٠٠٪.")
         return
 
     await _typing(context, update.effective_message.chat_id)
@@ -7452,7 +7570,8 @@ async def _handle_search_chat(update: Update, context: ContextTypes.DEFAULT_TYPE
         results = await web_search(settings, text)
     except Exception as exc:  # noqa: BLE001
         log.info("search skipped: %s", exc)
-        await _answer(update, context, chat_system(user_name=user.first_name, extra=persona_style(user.id)), text)
+        await _answer(update, context, chat_system(user_name=user.first_name, extra=persona_style(user.id)),
+                      text, suffix="الرد ده من معرفتي من غير بحث حديث — ممكن يكون فيه حاجة قديمة، وأنا مش متأكد منها ١٠٠٪.")
         return
 
     bump(user.id, "searches")
@@ -10308,6 +10427,13 @@ def _private_pilot() -> bool:
     return os.getenv("SANAD_PRIVATE_PILOT", "").strip().lower() != "false"
 
 
+def pilot_preflight_ok() -> bool:
+    """وضع الطيار من غير SANAD_OWNER_ID معناه سكوت تام للكل — نرفض البدء بدل ما نسكت."""
+    if not _private_pilot():
+        return True
+    return bool(_pilot_owner_id())
+
+
 def _pilot_owner_id() -> int:
     value = os.getenv("SANAD_OWNER_ID", "").strip()
     return int(value) if value.isascii() and value.isdecimal() and len(value) <= 16 else 0
@@ -11228,6 +11354,8 @@ def wants_pdf_to_word(caption: str) -> bool:
 
 IMAGE_PDF_MAX_PAGES = 10
 _IMAGE_PDF_ALBUMS: dict[tuple[int, str], dict] = {}
+_IMAGE_PDF_CLOSED: dict[tuple[int, str], float] = {}
+IMAGE_PDF_CLOSED_TTL = 180.0
 _IMAGE_PDF_TASKS: dict[tuple[int, str], "asyncio.Task"] = {}
 
 
@@ -11290,17 +11418,53 @@ def _pdf_file_name(stem: str = "ملف") -> str:
     return f"{base or 'ملف'}.pdf"
 
 
-def images_to_pdf(images: list[bytes], resolution: int = 150) -> bytes:
-    """ملف PDF واحد بصفحة لكل صورة، بنفس الترتيب ونفس نسبة الأبعاد (مفيش قص)."""
+def images_to_pdf(images: list[bytes], resolution: int = 150,
+                  max_pages: int | None = None) -> bytes:
+    """ملف PDF واحد بصفحة لكل صورة، بنفس الترتيب ونفس نسبة الأبعاد (مفيش قص).
+
+    الصفحات بتتحوّل واحدة واحدة وبتتجمّع، فالذاكرة ما بتشيلش غير صورة واحدة
+    مفكوكة. قبل كده كان كل الصور بتتفك مرة واحدة، و١٠ صور ١٢ ميجا كانت
+    توصل ~٨٧٧ ميجا ذاكرة على نسخة حدها ٥١٢.
+    """
     if not images:
         raise ValueError("no images")
-    if len(images) > IMAGE_PDF_MAX_PAGES:
+    limit = int(max_pages or IMAGE_PDF_MAX_PAGES)
+    if len(images) > limit:
         raise ValueError("too many pages")
+    try:
+        from pypdf import PdfReader, PdfWriter
+    except Exception as exc:  # noqa: BLE001
+        log.warning("SANAD_PDF fallback=pil memory_heavy pypdf_unavailable=%s",
+                    type(exc).__name__)
+        PdfReader = None
+    if PdfReader is not None:
+        writer = PdfWriter()
+        for data in images:
+            img = _image_page(data)
+            try:
+                page_buf = io.BytesIO()
+                img.save(page_buf, format="PDF", resolution=resolution)
+            finally:
+                try:
+                    img.close()
+                except Exception:  # noqa: BLE001
+                    pass
+            page_buf.seek(0)
+            writer.append(PdfReader(page_buf))
+        out = io.BytesIO()
+        writer.write(out)
+        return out.getvalue()
     pages = [_image_page(data) for data in images]
     out = io.BytesIO()
     pages[0].save(out, format="PDF", resolution=resolution,
                   save_all=len(pages) > 1, append_images=pages[1:])
     return out.getvalue()
+
+
+def _album_debounce(settings) -> float:
+    """مدة السكون اللي بعدها بنقفل الألبوم — من الإعدادات وبحدود آمنة."""
+    ms = int(getattr(settings, "image_pdf_debounce_ms", 2000) or 2000)
+    return max(0.5, min(10.0, ms / 1000.0))
 
 
 async def _album_collect(update, context, group_id: str, data: bytes, caption: str,
@@ -11312,8 +11476,14 @@ async def _album_collect(update, context, group_id: str, data: bytes, caption: s
     نشترط إن الكابشن عليها، وبنثبت طلب الـPDF على الألبوم كله لما أي صورة تطلبه.
     """
     key = (int(getattr(update.effective_chat, "id", 0)), str(group_id))
+    if key not in _IMAGE_PDF_ALBUMS:
+        closed_at = _IMAGE_PDF_CLOSED.get(key)
+        if closed_at is not None and (time.monotonic() - closed_at) < IMAGE_PDF_CLOSED_TTL:
+            await _send(update.effective_message,
+                        "الألبوم ده اتعمل ملفه خلاص 📄 لو عايز صور تانية، ابعتها في ألبوم جديد.")
+            return
     entry = _IMAGE_PDF_ALBUMS.setdefault(key, {
-        "items": [], "images": [], "wants_pdf": False, "caption": "",
+        "items": [], "images": [], "wants_pdf": False, "caption": "", "acked": False,
         "message": update.effective_message, "context": context,
         "user_id": int(user_id), "settings": settings, "skipped": 0,
     })
@@ -11327,13 +11497,20 @@ async def _album_collect(update, context, group_id: str, data: bytes, caption: s
                                "data": data, "caption": caption})
     else:
         entry["skipped"] += 1
+    if entry["wants_pdf"] and not entry.get("acked"):
+        entry["acked"] = True
+        try:
+            await _send(update.effective_message, "استلمت الصور، بجهّز الملف… 📄")
+        except Exception as exc:  # noqa: BLE001
+            log.warning("SANAD_ALBUM ack_failed %s", type(exc).__name__)
     old = _IMAGE_PDF_TASKS.pop(key, None)
     if old is not None:
         old.cancel()
-    _IMAGE_PDF_TASKS[key] = asyncio.create_task(_album_flush(key))
+    _IMAGE_PDF_TASKS[key] = asyncio.create_task(
+        _album_flush(key, delay=_album_debounce(settings)))
 
 
-async def _album_flush(key: tuple[int, str], delay: float = 1.2) -> None:
+async def _album_flush(key: tuple[int, str], delay: float = 2.0) -> None:
     try:
         await asyncio.sleep(delay)
     except asyncio.CancelledError:
@@ -11342,6 +11519,10 @@ async def _album_flush(key: tuple[int, str], delay: float = 1.2) -> None:
     _IMAGE_PDF_TASKS.pop(key, None)
     if not entry:
         return
+    _IMAGE_PDF_CLOSED[key] = time.monotonic()
+    for stale in [k for k, at in _IMAGE_PDF_CLOSED.items()
+                  if time.monotonic() - at >= IMAGE_PDF_CLOSED_TTL]:
+        _IMAGE_PDF_CLOSED.pop(stale, None)
     message = entry["message"]
     if not entry["wants_pdf"]:
         # ألبوم عادي من غير طلب PDF: كل صورة بتتعامل زي ما كانت بتتعامل قبل كده
@@ -11353,21 +11534,29 @@ async def _album_flush(key: tuple[int, str], delay: float = 1.2) -> None:
             except Exception as exc:  # noqa: BLE001
                 log.warning("SANAD_ALBUM replay_failed %s", type(exc).__name__)
         return
-    images = entry["images"][:IMAGE_PDF_MAX_PAGES]
+    limit = max(1, int(getattr(entry["settings"], "image_pdf_max_pages", IMAGE_PDF_MAX_PAGES)))
+    images = entry["images"][:limit]
     extra = len(entry["images"]) - len(images)
     if not images:
         await _send(message, "مقدرتش أنزّل صور الألبوم. جرّب تبعتها تاني.")
         return
     try:
-        pdf_bytes = await asyncio.to_thread(images_to_pdf, images)
+        pdf_bytes = await asyncio.to_thread(images_to_pdf, images, 150, limit)
     except Exception as exc:  # noqa: BLE001
         log.warning("SANAD_CONVERT album_pdf_failed %s", type(exc).__name__)
         await _send(message, "مقدرتش أجمع الصور في PDF. جرّب صور أوضح أو أصغر.")
         return
+    max_mb = max(1, int(getattr(entry["settings"], "image_pdf_max_mb", 30)))
+    if len(pdf_bytes) > max_mb * 1024 * 1024:
+        got = int(round(len(pdf_bytes) / 1048576))
+        await _send(message, f"الصور اتجمّعت بس الملف طلع {_ar_num(got)} ميجا، "
+                             f"وأكبر من الحد ({_ar_num(max_mb)} ميجا). "
+                             "ابعت صور أقل أو أصغر وأنا أعملهالك.")
+        return
     pages = len(images)
     note = f"الصور بقت ملف PDF ({_ar_num(pages)} صفحة)."
     if extra or entry["skipped"]:
-        note += "\n(في صور زيادة أو مش مقروءة اتشالت — الحد %d صورة في الملف.)" % IMAGE_PDF_MAX_PAGES
+        note += "\n(في صور زيادة أو مش مقروءة اتشالت — الحد %d صورة في الملف.)" % limit
     try:
         await message.reply_document(document=io.BytesIO(pdf_bytes),
                                      filename=_pdf_file_name("صور"), caption=note)
@@ -11432,10 +11621,16 @@ async def _convert_tool(update: Update, context: ContextTypes.DEFAULT_TYPE, data
         return True
     if mime.startswith("image/") and wants_image_to_pdf(caption):
         try:
-            pdf_bytes = images_to_pdf([data])
+            pdf_bytes = images_to_pdf([data], max_pages=1)
         except Exception as exc:  # noqa: BLE001
             log.warning("SANAD_CONVERT image_pdf_failed %s", type(exc).__name__)
             await _send(message, "مقدرتش أحول الصورة لـPDF. جرّب صورة تانية.")
+            return True
+        max_mb = max(1, int(getattr(_settings(context), "image_pdf_max_mb", 30)))
+        if len(pdf_bytes) > max_mb * 1024 * 1024:
+            got = int(round(len(pdf_bytes) / 1048576))
+            await _send(message, f"الملف طلع {_ar_num(got)} ميجا، وأكبر من الحد "
+                                 f"({_ar_num(max_mb)} ميجا). جرّب صورة أصغر.")
             return True
         try:
             await message.reply_document(document=io.BytesIO(pdf_bytes),
@@ -15145,6 +15340,11 @@ def _telegram_call(token: str, method: str) -> dict:
     return response.json()
 
 
+def _expected_username() -> str:
+    """اسم البوت المتوقع في فحص البدء — من BOT_USERNAME وبيرجع للقيمة القديمة."""
+    return (_str("BOT_USERNAME", "sanad1_ai_bot") or "sanad1_ai_bot").lstrip("@").strip()
+
+
 def preflight_or_stop(token: str) -> None:
     """Read identity and queue metadata only; nothing is consumed and nothing is logged."""
     try:
@@ -15154,10 +15354,11 @@ def preflight_or_stop(token: str) -> None:
         log.error("SANAD_PREFLIGHT stopped reason=%s", type(exc).__name__)
         raise SystemExit(1) from None
     allow_backlog = os.getenv("SANAD_ALLOW_BACKLOG", "").strip().lower() in {"1", "true", "yes", "on"}
+    expected = _expected_username()
     ok = _preflight_ok(me.get("username"), info.get("url"), info.get("pending_update_count"),
-                       allow_backlog=allow_backlog)
+                       expected=expected, allow_backlog=allow_backlog)
     log.warning("SANAD_PREFLIGHT expected_identity=%s pending=%s webhook=%s backlog_allowed=%s",
-                (me.get("username") or "").casefold() == "sanad1_ai_bot",
+                (me.get("username") or "").casefold() == expected.casefold(),
                 info.get("pending_update_count"), bool(info.get("url")), allow_backlog)
     if not ok:
         log.error("SANAD_PREFLIGHT stopped: backlog or unexpected account. No polling started.")
@@ -15202,6 +15403,10 @@ def main() -> None:
         .post_stop(post_stop)
         .build()
     )
+    if not pilot_preflight_ok():
+        log.error("SANAD_PILOT owner_missing — وضع الطيار شغال من غير SANAD_OWNER_ID،"
+                  " والبوت كان هيسكت للكل. مش هنبدأ.")
+        raise SystemExit(1)
     app.bot_data["settings"] = settings
     register(app)
 
