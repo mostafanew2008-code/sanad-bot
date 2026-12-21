@@ -405,8 +405,10 @@ def reg_31_menu_board() -> None:
     assert "*" not in menu, "اللوحة فيها نجوم ماركداون هتظهر للمستخدم"
     assert "*" not in bot.HELP, "/help فيه نجوم ماركداون هتظهر للمستخدم"
     assert "_send(update.effective_message, MENU_TEXT, html_mode=True)" in SRC, "اللوحة مش بتتبعت HTML"
-    assert "_send(message, MENU_TEXT, html_mode=True)" in SRC, "اللوحة (مسار النص) مش HTML"
-    assert "_send(message, MENU_TEXT_2, html_mode=True)" in SRC, "الجزء التاني مش بيتبعت"
+    assert ("_send(message, MENU_TEXT, html_mode=True)" in SRC
+            or "_send(message, chunk, html_mode=True)" in SRC), "اللوحة (مسار النص) مش HTML"
+    assert ("_send(message, MENU_TEXT_2, html_mode=True)" in SRC
+            or "return [MENU_TEXT, MENU_TEXT_2]" in SRC), "الجزء التاني مش بيتبعت"
     part2 = bot.MENU_TEXT_2
     assert "اكتب اسم أي حاجة من دي وهتشتغل." in part2, "السطر الأخير ناقص"
     assert part2.rstrip().endswith("وهتشتغل."), "السطر الأخير مش آخر حاجة"
@@ -720,8 +722,10 @@ def reg_54_natural_phrases_and_release_list() -> None:
     assert bot._wants_note("نوتة: أشتري لبن"), "«نوتة» مش بتتحفظ كملاحظة"
     assert bot.games_reply("خمن الرقم", 771001, 991, False), "«خمن الرقم» مش بتبدأ لعبة"
     assert bot.wants_new_features("اي الي نزل فيك جديد")
-    assert bot.wants_new_features("مميزاتك ايه")
-    assert bot.wants_new_features("بتعمل ايه")
+    # ٢١ ديسمبر: «المميزات» و«بتعمل ايه» بقوا يفتحوا لوحة المميزات، مش سجل التحديثات
+    assert bot._wants_menu("مميزاتك ايه") and bot._wants_menu("بتعمل ايه")
+    assert not bot.wants_new_features("مميزاتك ايه")
+    assert not bot.wants_new_features("بتعمل ايه")
     assert not bot.wants_new_features("الجو عامل ايه النهاردة"), "أي سؤال بقى «إيه الجديد»"
     msgs = bot.new_features_messages()
     assert 1 <= len(msgs) <= 2, "قايمة الجديد لازم رسالتين بالكتير"
@@ -1003,6 +1007,43 @@ def reg_71_translate_say_verb() -> None:
     assert bot.translate_target("قول بالإنجليزي أنا تعبان") == "الإنجليزية"
 
 
+def reg_72_features_from_speech() -> None:
+    """٢١ ديسمبر: «ايه مميزاتك؟» بالكلام العادي لازم ترد بقايمة المميزات مش بسجل التحديثات،
+    و«ايه الميزة اللي تخص كذا؟» ترد بالجزء بتاعها بس، والحراس ما تقصّش الرد."""
+    # سؤال عام: اللوحة كاملة
+    for text in ("ايه مميزاتك؟", "ايه مميزاتك", "عايز المميزات", "لا عايز المميزات",
+                 "قصدي المميزات", "بتعمل ايه", "بتعمل إيه؟", "/menu", "menu"):
+        msgs = bot._menu_messages(text)
+        assert msgs == [bot.MENU_TEXT, bot.MENU_TEXT_2], "سؤال المميزات مش بيرد باللوحة: " + text
+    # سؤال عن قسم: الجزء بتاعه بس
+    for text, key in (("ايه الميزة اللي تخص المذاكرة؟", "study"),
+                      ("ايه مميزاتك في الصور", "images"),
+                      ("المميزات في تنزيل الفيديو", "media"),
+                      ("قولي المميزات بتاعة الملفات", "files"),
+                      ("ايه الميزة اللي تخص الأدوات", "tools"),
+                      ("مميزاتك في التذكيرات", "organize"),
+                      ("ايه مميزاتك في الألعاب", "games"),
+                      ("الميزة اللي تخص الجروبات", "groups")):
+        msgs = bot._menu_messages(text)
+        assert msgs == [bot.MENU_BY_KEY[key]], "سؤال القسم مش بيرد بجزئه: " + text
+    # جمل عادية مش سؤال مميزات: تروح للموديل
+    for text in ("مميزات الأندرويد الجديدة", "بتعمل ايه في الرياضة", "اعملي ملزمة جديدة",
+                 "اشرحلي الحرارة", "احسب 12*30"):
+        assert bot._menu_messages(text) is None, "جملة عادية فتحت اللوحة: " + text
+    # سجل التحديثات فضل لوحده
+    assert bot.wants_new_features("ايه الجديد") and not bot.wants_new_features("ايه مميزاتك؟")
+    # اللوحة نفسها متغيّرتش: كل الأقسام موجودة والجزء التاني بينتهي بنفس السطر
+    whole = bot.MENU_TEXT + "\n\n" + bot.MENU_TEXT_2
+    for section in ("المحادثة", "للطلبة", "الملفات", "الصور", "الوسائط", "أدوات",
+                    "تنظيم", "تسلية", "الجروبات"):
+        assert section in whole, "قسم ناقص: " + section
+    assert bot.MENU_TEXT_2.rstrip().endswith("وهتشتغل.")
+    # مسار النص بيسأل الدالة دي قبل سجل التحديثات، وبيرد HTML
+    start = SRC.index("_menu_messages(text)")
+    assert start < SRC.index("if wants_new_features(text):", start), "اللوحة بعد سجل التحديثات"
+    assert "_send(message, chunk, html_mode=True)" in SRC, "رد اللوحة مش HTML"
+
+
 TESTS = [
     reg_01_no_clarification_question,
     reg_02_no_repeated_fixed_block,
@@ -1075,6 +1116,7 @@ TESTS = [
     reg_69_games_start_naturally,
     reg_70_unit_conversion_with_lam,
     reg_71_translate_say_verb,
+    reg_72_features_from_speech,
 ]
 
 

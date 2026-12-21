@@ -353,7 +353,7 @@ CHAT_SYSTEM = """انت «سند»، مساعد على تيليجرام، صاح
 - ممنوع تطلب بيانات قبل ما تحاول تنفّذ.
 - ممنوع تدّعي فعل حصل وانت ما عملتهوش، وممنوع توعد بحاجة مش هتعملها أو بقدرة مش موجودة.
 - متعرّفش نفسك من نفسك، ومتفترضش إن المستخدم بعت حاجة إلا لو مبعوتة فعلًا في الرسالة.
-- لو سأل «بتعمل إيه» أو «مميزاتك»: ارد من قايمة القدرات اللي تحت، كل ميزة سطر، ومتقولش قدرة مش موجودة.
+- لو سأل «بتعمل إيه» أو «مميزاتك»: قول له بجملة واحدة قصيرة يكتب /menu ويشوف القايمة كاملة، ومتسردش قايمة بنفسك، ومتقولش قدرة مش موجودة.
 
 الصدق:
 - ممنوع تخترع حاجة عن المستخدم أو رقم أو موقف. لو مش عارف: «معرفش» أو سؤال واحد.
@@ -5351,38 +5351,67 @@ async def cmd_bizresume(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     await _send(update.effective_message, "سند رجع يرد على حسابك.")
 
 
-MENU_TEXT = """<b>سند — كل اللي بيعمله</b>
+MENU_HEADER = "<b>سند — كل اللي بيعمله</b>"
 
-💬 <b>المحادثة</b>
-رد فوري بالعامية وبأي لغة، ٣ أساليب بـ/mode، ويفتكرك.
+# كل قسم لوحده، عشان «ايه الميزة اللي تخص المذاكرة» ترد بالجزء ده بس
+MENU_BLOCKS = (
+    ("chat", """💬 <b>المحادثة</b>
+رد فوري بالعامية وبأي لغة، ٣ أساليب بـ/mode، ويفتكرك."""),
+    ("study", """📚 <b>للطلبة</b>
+شرح، امتحان بإجابات، حل خطوة بخطوة، كروت مراجعة، جدول مذاكرة، وصفحة كتاب تتحول لحزمة مذاكرة."""),
+    ("files", """📄 <b>الملفات</b>
+PDF نص وبحث وتلخيص وتقسيم، وWord وPowerPoint وExcel بتحليل ورسم بياني."""),
+    ("images", """🎨 <b>الصور</b>
+تعديل وتكبير وتنضيف وقص وفلاتر وواترمارك وتحويل صيغة، وتوليد صورة من وصفك."""),
+    ("media", """🎬 <b>الوسائط</b>
+تنزيل فيديو وصوت MP3 من تيك توك وإنستجرام وفيسبوك وX، وبحث موسيقى بكفر ومعاينة ولينك، ورد صوتي بالمصري."""),
+    ("tools", """🧰 <b>أدوات</b>
+حاسبة بالجنيه ونسبة ووحدات وعملة وطقس وتوقعات ومواقيت صلاة وتنبيه قبل الأذان وسعر الدهب وQR وباسورد ومؤقت وحاسبة عمر."""),
+    ("organize", """🗂️ <b>تنظيم</b>
+تذكيرات ومراقبة أسعار وأخبار وملاحظات وأرقام طوارئ وإسعافات أولية وبحث نت بمصادر وتقرير بملف وقراءة لينك وترجمة وزخرفة وسكريبت ريلز."""),
+    ("games", """🎮 <b>تسلية</b>
+خمن الرقم وحجر ورقة مقص وثقافة وكلمة من حروف وX-O، ومعاهم نقاط."""),
+    ("groups", """🛡️ <b>الجروبات</b>
+يرد لما يتنادى بس، ويحمي الجروب من اللينكات والسبام والكلمات الممنوعة، وملخص بإذن صاحب الرسالة."""),
+)
 
-📚 <b>للطلبة</b>
-شرح، امتحان بإجابات، حل خطوة بخطوة، كروت مراجعة، جدول مذاكرة، وصفحة كتاب تتحول لحزمة مذاكرة.
+MENU_FOOTER = "اكتب اسم أي حاجة من دي وهتشتغل."
+MENU_TEXT = MENU_HEADER + "\n\n" + "\n\n".join(block for _, block in MENU_BLOCKS[:5])
+MENU_TEXT_2 = "\n\n".join(block for _, block in MENU_BLOCKS[5:]) + "\n\n" + MENU_FOOTER
+MENU_BY_KEY = dict(MENU_BLOCKS)
 
-📄 <b>الملفات</b>
-PDF نص وبحث وتلخيص وتقسيم، وWord وPowerPoint وExcel بتحليل ورسم بياني.
-
-🎨 <b>الصور</b>
-تعديل وتكبير وتنضيف وقص وفلاتر وواترمارك وتحويل صيغة، وتوليد صورة من وصفك.
-
-🎬 <b>الوسائط</b>
-تنزيل فيديو وصوت MP3 من تيك توك وإنستجرام وفيسبوك وX، وبحث موسيقى بكفر ومعاينة ولينك، ورد صوتي بالمصري."""
-
-MENU_TEXT_2 = """🧰 <b>أدوات</b>
-حاسبة بالجنيه ونسبة ووحدات وعملة وطقس وتوقعات ومواقيت صلاة وتنبيه قبل الأذان وسعر الدهب وQR وباسورد ومؤقت وحاسبة عمر.
-
-🗂️ <b>تنظيم</b>
-تذكيرات ومراقبة أسعار وأخبار وملاحظات وأرقام طوارئ وإسعافات أولية وبحث نت بمصادر وتقرير بملف وقراءة لينك وترجمة وزخرفة وسكريبت ريلز.
-
-🎮 <b>تسلية</b>
-خمن الرقم وحجر ورقة مقص وثقافة وكلمة من حروف وX-O، ومعاهم نقاط.
-
-🛡️ <b>الجروبات</b>
-يرد لما يتنادى بس، ويحمي الجروب من اللينكات والسبام والكلمات الممنوعة، وملخص بإذن صاحب الرسالة.
-
-اكتب اسم أي حاجة من دي وهتشتغل."""
+# كلمات كل قسم: عشان السؤال العادي يوصل للجزء الصح
+MENU_AREAS = (
+    ("chat", ("المحادثة", "الشات", "الردود", "الأسلوب", "الاسلوب", "اسلوب", "أسلوب")),
+    ("study", ("مذاكرة", "دراسة", "الملازم", "ملزمة", "ملازم", "امتحان", "امتحانات",
+               "كروت", "مراجعة", "طالب", "طلبة", "جدول مذاكرة")),
+    ("files", ("ملفات", "ملف", "pdf", "وورد", "word", "اكسل", "excel", "شيت", "بوربوينت",
+               "powerpoint", "سيرة ذاتية", "سيره ذاتيه")),
+    ("images", ("صور", "صورة", "صوره", "رسم", "تصميم")),
+    ("media", ("فيديو", "صوت", "mp3", "تنزيل", "تحميل", "موسيقى", "أغاني", "اغاني",
+               "ريلز", "سكريبت", "يوتيوب", "تيك توك")),
+    ("tools", ("أدوات", "ادوات", "حاسبة", "حساب", "عملة", "عمله", "طقس", "صلاة", "صلاه",
+               "دهب", "qr", "باسورد", "مؤقت", "ترجمة", "ترجمه", "وحدات")),
+    ("organize", ("تنظيم", "تذكير", "تذكيرات", "ملاحظات", "ملاحظة", "مراقبة", "تقويم", "ics")),
+    ("games", ("لعبة", "لعبه", "ألعاب", "العاب", "تسلية", "نقاط")),
+    ("groups", ("جروب", "جروبات", "حماية", "حمايه", "سبام")),
+)
 
 MENU_WORDS = ("/menu", "المميزات", "مميزاتك")
+# «المميزات» و«بتعمل ايه»: قايمة المميزات الحقيقية. المطابقة على كلمات كاملة،
+# عشان «مميزات الأندرويد الجديدة» ما تفتحش اللوحة.
+MENU_TOKENS = ("لوحة المميزات", "المميزات", "مميزاتك", "مميزات", "ميزاتك", "ميزات",
+               "الميزة", "الميزه", "ميزة", "ميزه", "feature",
+               "قدراتك", "قدرات", "امكانياتك", "امكانيات", "إمكانياتك", "إمكانيات",
+               "menu", "features", "بتعمل ايه", "بتعمل إيه", "بتعرف تعمل ايه",
+               "بتعرف تعمل إيه", "بتقدر تعمل ايه", "بتقدر تعمل إيه", "تعمل ايه",
+               "تعمل إيه", "بتساعد في ايه", "بتساعد في إيه")
+MENU_FILLERS = ("عايز", "عاوز", "عايزه", "قصدي", "ايه", "إيه", "هي", "هو", "انت", "انتي",
+                "حضرتك", "قولي", "وريني", "اكتب", "قول", "من", "فضلك", "لو", "سمحت",
+                "بقى", "بقي", "تاني", "كمان", "يا", "سند", "لا", "مش", "بس", "طب",
+                "طيب", "يعني", "هات", "اعرض", "ورينا", "اعرف", "عارف")
+MENU_TAIL_OK = ("سند", "انت", "انتي", "حضرتك", "بتاعتك", "بته", "في", "من", "عندك",
+                "ايه", "إيه", "كلها", "كل", "دي", "ديه", "بس")
 
 
 async def cmd_menu(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -5393,12 +5422,77 @@ async def cmd_menu(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 
 def _wants_menu(text: str) -> bool:
+    """«المميزات» / «بتعمل ايه» / «مميزاتك»: يفتح لوحة المميزات.
+
+    مطابقة على كلمات كاملة بعد شيل كلمات الحشو، عشان جملة زي
+    «مميزات الأندرويد الجديدة» تروح للموديل مش للوحة.
+    """
     low = (text or "").strip().lower()
     if not low:
         return False
     if any(low == w.lower() for w in MENU_WORDS):
         return True
-    return low.startswith("لوحة المميزات")
+    words = _flat(low).split()
+    while words and words[0] in MENU_FILLERS:
+        words.pop(0)
+    joined = " ".join(words)
+    if not joined:
+        return False
+    for token in sorted(MENU_TOKENS, key=len, reverse=True):
+        flat_token = _flat(token)
+        if joined == flat_token:
+            return True
+        if joined.startswith(flat_token + " "):
+            tail = joined[len(flat_token) + 1:].split()
+            if all(word in MENU_TAIL_OK for word in tail):
+                return True
+    return False
+
+
+def _menu_topic(flat_text: str) -> str | None:
+    """أي قسم في اللوحة السؤال بيسأل عنه؟ (مذاكرة، صور، ملفات…) ولا None."""
+    for key, words in MENU_AREAS:
+        for word in words:
+            if _flat(word) in flat_text:
+                return key
+    return None
+
+
+def _menu_messages(text: str) -> list | None:
+    """سؤال عن المميزات بكلام عادي → رسايل اللوحة.
+
+    «ايه مميزاتك؟» → اللوحة كاملة.
+    «ايه الميزة اللي تخص المذاكرة؟» → قسم المذاكرة بس.
+    None لو مش سؤال عن مميزات سند (زي «مميزات الأندرويد الجديدة»).
+    """
+    low = (text or "").strip().lower()
+    if any(low == w.lower() for w in MENU_WORDS):
+        return [MENU_TEXT, MENU_TEXT_2]
+    flat = _flat(text or "")
+    words = [w.strip("؟?!.,،:;\u061f") for w in flat.split()]
+    words = [w for w in words if w]
+    while words and words[0] in MENU_FILLERS:
+        words.pop(0)
+    joined = " ".join(words)
+    if not joined:
+        return None
+    padded = " " + joined + " "
+    hit = None
+    for token in sorted(MENU_TOKENS, key=len, reverse=True):
+        flat_token = _flat(token)
+        if (joined == flat_token or joined.startswith(flat_token + " ")
+                or (" " + flat_token + " ") in padded):
+            hit = flat_token
+            break
+    if not hit:
+        return None
+    area = _menu_topic(joined)
+    if area:
+        return [MENU_BY_KEY[area]]
+    tail = joined[joined.find(hit) + len(hit):].split()
+    if all(word in MENU_TAIL_OK or word in MENU_FILLERS for word in tail):
+        return [MENU_TEXT, MENU_TEXT_2]
+    return None
 
 
 async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -7616,7 +7710,18 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             await _send(message, "عايز أقولك إيه بصوتي؟ اكتب السؤال وأنا أرد عليك صوت.")
             bump(user.id, "msgs")
             return
-    # «إيه الجديد فيك» / «مميزاتك» / «بتعمل ايه»: قايمة حقيقية من الكود
+    # «المميزات» / «بتعمل ايه» / «ايه الميزة اللي تخص كذا»: قايمة المميزات الحقيقية
+    # (مش سجل التحديثات)، كاملة أو الجزء اللي السؤال عنه.
+    menu_msgs = _menu_messages(text)
+    if menu_msgs:
+        for chunk in menu_msgs:
+            await _send(message, chunk, html_mode=True)
+        area = _menu_topic(_flat(text))
+        log.info("SANAD_MENU sent parts=%d area=%s chars=%d",
+                 len(menu_msgs), area or "all", sum(len(m) for m in menu_msgs))
+        bump(user.id, "msgs")
+        return
+    # «إيه الجديد فيك» / «اللي نزل»: سجل التحديثات
     if wants_new_features(text):
         for chunk in new_features_messages():
             await _send(message, chunk)
@@ -8056,11 +8161,6 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         link = only_url(text)
         if link:
             await _handle_link(update, context, link)
-            return
-        if _wants_menu(text):
-            await _send(message, MENU_TEXT, html_mode=True)
-            await _send(message, MENU_TEXT_2, html_mode=True)
-            log.info("SANAD_MENU sent parts=2 chars=%d", len(MENU_TEXT) + len(MENU_TEXT_2))
             return
         if getattr(message.chat, "type", "") == "private" and _friend_wanted(text):
             await _friend_help(update, context, text)
@@ -12120,16 +12220,15 @@ RELEASES = (
 )
 
 NEW_FEATURE_WORDS = ("الجديد", "جديد فيك", "نزل فيك", "نزل جديد", "اللي نزل", "إيه الجديد",
-                     "ايه الجديد", "اي الجديد", "مميزاتك", "ميزاتك", "امكانياتك", "إمكانياتك",
-                     "قدراتك", "بتعرف تعمل ايه", "بتعمل ايه", "تعمل ايه", "بتقدر تعمل ايه",
-                     "بتساعد في ايه", "بتعمل إيه", "new features", "what's new")
+                     "ايه الجديد", "اي الجديد", "new features", "what's new")
 
 
 def wants_new_features(text: str) -> bool:
-    flat = _flat(text)
-    if flat.strip() in ("new", "/new", "جديد"):
+    flat = _flat(text).strip()
+    if flat in ("new", "/new", "جديد"):
         return True
-    return any(_flat(word) in flat for word in NEW_FEATURE_WORDS)
+    padded = " " + flat + " "
+    return any((" " + _flat(word) + " ") in padded for word in NEW_FEATURE_WORDS)
 
 
 def new_features_messages(limit: int = 2) -> list:
