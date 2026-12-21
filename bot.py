@@ -13555,6 +13555,10 @@ LESSON_ONE_SYSTEM = """انت بتذاكر لطالب مصري من ملزمة �
 أسئلة: سؤالين على الأقل متوقعين في الامتحان من النص ده بالظبط، وتحت كل سؤال إجابة قصيرة في سطر.
 ممنوع أي معلومة من برّه النص، وممنوع تخلص الرد قبل ما تكتب الأسئلة."""
 
+LESSON_QUESTIONS_SYSTEM = """من نص الملزمة اللي هيوصلك، اطلع سؤالين متوقعين في الامتحان بس.
+لكل سؤال: السؤال في سطر، وتحتيه «ج:» والإجابة القصيرة في سطر.
+ممنوع ملخص وممنوع نقاط وممنوع أي كلام قبل الأسئلة. الأسئلة بس."""
+
 LESSON_SECTION_SYSTEM = """انت بتذاكر لطالب مصري من ملزمة.
 من النص اللي هيوصلك اطلع بالترتيب:
 أهم النقاط: ٣-٥ نقط، كل نقطة سطر واحد قصير.
@@ -13657,29 +13661,48 @@ async def _lesson_pack(update: Update, context: ContextTypes.DEFAULT_TYPE, text:
     summary = ""
     one_section = len(sections) == 1
     if one_section:
-        # مادة قصيرة: نداء واحد بيطلع الملخص والنقاط والأسئلة مع بعض
+        # مادة قصيرة: الملخص نداء، والأسئلة نداء مستقل — عشان الملخص الطويل ما ياكلش الأسئلة
+        body = sections[0][:LESSON_SUMMARY_CHARS]
         part = ""
         for attempt in range(LESSON_SECTION_TRIES):
             if attempt:
                 await asyncio.sleep(LESSON_SECTION_BACKOFF * attempt)
             try:
-                reply = await chat(settings, LESSON_ONE_SYSTEM, [],
-                                   f"نص الملزمة:\n{sections[0][:LESSON_SUMMARY_CHARS]}",
-                                   max_tokens=900, profile="smart")
-                part = _strip_prompt_echo(_plain(reply.text), LESSON_ONE_SYSTEM)[0].strip()
+                reply = await chat(settings, LESSON_SUMMARY_SYSTEM, [], f"نص الملزمة:\n{body}",
+                                   max_tokens=500, profile="smart")
+                part = _strip_prompt_echo(_plain(reply.text), LESSON_SUMMARY_SYSTEM)[0].strip()
             except Exception as exc:  # noqa: BLE001
-                log.warning("SANAD_STUDY one_failed attempt=%s err=%s", attempt + 1,
+                log.warning("SANAD_STUDY one_summary_failed attempt=%s err=%s", attempt + 1,
                             type(exc).__name__)
                 continue
-            if part and lesson_has_questions(part):
+            if part:
+                break
+        questions = ""
+        for attempt in range(LESSON_SECTION_TRIES):
+            if attempt:
+                await asyncio.sleep(LESSON_SECTION_BACKOFF * attempt)
+            try:
+                reply = await chat(settings, LESSON_QUESTIONS_SYSTEM, [],
+                                   f"نص الملزمة:\n{body}", max_tokens=600, profile="smart")
+                questions = _strip_prompt_echo(_plain(reply.text),
+                                               LESSON_QUESTIONS_SYSTEM)[0].strip()
+            except Exception as exc:  # noqa: BLE001
+                log.warning("SANAD_STUDY one_questions_failed attempt=%s err=%s", attempt + 1,
+                            type(exc).__name__)
+                continue
+            if questions and lesson_has_questions(questions):
                 break
         if part:
-            await _send(message, _study_trim(part))
-            if not lesson_has_questions(part):
-                await _send(message, "الأسئلة مطلعتش مع القسم ده. اكتب /review لو عايز أسئلة "
-                                     "من الملزمة، أو ابعت الملف تاني.")
+            await _send(message, "الملخص:\n" + _study_trim(part, 2500))
+        if questions and lesson_has_questions(questions):
+            await _send(message, "أسئلة:\n" + _study_trim(questions, 2000))
         else:
-            await _send(message, "مقدرتش أطلع القسم ده دلوقتي. جرّب تبعته تاني بعد شوية.")
+            await _send(message, "الأسئلة مطلعتش مع الملزمة دي. اكتب /review لو عايز أسئلة، "
+                                 "أو ابعت الملف تاني.")
+        log.info("SANAD_STUDY one summary_chars=%s q_chars=%s q_ok=%s",
+                 len(part), len(questions), bool(questions and lesson_has_questions(questions)))
+        if not part and not questions:
+            await _send(message, "مقدرتش أطلع الملخص ولا الأسئلة دلوقتي. جرّب تبعتها تاني.")
             return True
         summary = part
     else:

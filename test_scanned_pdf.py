@@ -58,10 +58,8 @@ async def fake_chat(settings, system, convo, prompt, **kw):
     CALLS.append(system)
     if system == bot.OCR_SYSTEM:
         return SimpleNamespace(text="الحرارة بتنتقل من الأسخن للأبرد. " * 12)
-    if system == bot.LESSON_ONE_SYSTEM:
-        return SimpleNamespace(text="الملخص: الحرارة والضغط.\n"
-                                "أهم النقاط:\n1. الحرارة طاقة\n"
-                                "أسئلة:\nس: إيه الحرارة؟\nج: طاقة.")
+    if system == bot.LESSON_QUESTIONS_SYSTEM:
+        return SimpleNamespace(text="س: إيه الحرارة؟\nج: طاقة.")
     if system == bot.LESSON_SUMMARY_SYSTEM:
         return SimpleNamespace(text="الملخص: الحرارة والضغط.")
     return SimpleNamespace(text="أهم النقاط:\n1. الحرارة طاقة\nأسئلة:\nس: إيه الحرارة؟\nج: طاقة.")
@@ -84,9 +82,9 @@ async def main() -> None:
     handled = await bot._lesson_pack(upd, ctx, text, title="ممسوحة")
     assert handled is True
     out = " ".join(upd.effective_message.sent)
-    assert "الملخص" in out and "أهم النقاط" in out, out[:200]
-    assert len([c for c in CALLS if c in (bot.LESSON_SUMMARY_SYSTEM,
-                                          bot.LESSON_ONE_SYSTEM)]) == 1, CALLS
+    assert "الملخص" in out and "أسئلة" in out, out[:200]
+    assert CALLS.count(bot.LESSON_SUMMARY_SYSTEM) == 1, CALLS
+    assert CALLS.count(bot.LESSON_QUESTIONS_SYSTEM) == 1, CALLS
 
     # ------------------------------------------------------------ 3) لما التحويل مش متاح
     original = pdf.render_pages

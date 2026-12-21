@@ -440,7 +440,9 @@ async def main() -> int:
         await bot._lesson_pack(upd, ctx, study_text, title="فيزياء")
 
     def _study_check(upd, got):
-        missing = [n for n in ("الملخص", "النقاط", "سؤال") if n not in got]
+        missing = [n for n in ("الملخص", "أسئلة") if n not in got]
+        if "الأسئلة مطلعتش" in got:
+            missing.append("الأسئلة نفسها")
         return (not missing, "" if not missing else "ناقص: " + ",".join(missing))
 
     await _run("ملزمة", "ملف ملزمة فيزياء", _study_flow, _study_check, uid=OWNER)
