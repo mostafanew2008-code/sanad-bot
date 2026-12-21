@@ -200,6 +200,7 @@ class Settings:
     image_pdf_max_pages: int
     image_pdf_debounce_ms: int
     image_pdf_max_mb: int
+    exam_ttl_hours: int
     max_voice_seconds: int
 
     # --- مميزات ---
@@ -281,6 +282,7 @@ def load() -> Settings:
         image_pdf_max_pages=_int("IMAGE_PDF_MAX_PAGES", IMAGE_PDF_MAX_PAGES),
         image_pdf_debounce_ms=_int("IMAGE_PDF_DEBOUNCE_MS", 2000),
         image_pdf_max_mb=_int("IMAGE_PDF_MAX_MB", 30),
+        exam_ttl_hours=_int("EXAM_TTL_HOURS", 24),
         max_voice_seconds=max(1, min(60, _int("MAX_VOICE_SECONDS", 60))),
         enable_search=_bool("ENABLE_SEARCH", True),
         enable_video=_bool("ENABLE_VIDEO", False),
@@ -841,6 +843,26 @@ def init(data_dir: str) -> None:
             );
 
             -- الانضمام بالدعوات: الكود بيتحفظ hash بس، مفيش كود صريح في القاعدة
+            -- امتحانات: المدرس بيعملها، والطلبة بيجاوبوا من لينك مؤقت
+            CREATE TABLE IF NOT EXISTS exams (
+                id         INTEGER PRIMARY KEY AUTOINCREMENT,
+                owner_id   INTEGER NOT NULL,
+                title      TEXT NOT NULL,
+                questions  TEXT NOT NULL,
+                token_hash TEXT,
+                created_at TEXT NOT NULL,
+                closes_at  TEXT,
+                closed     INTEGER NOT NULL DEFAULT 0
+            );
+
+            CREATE TABLE IF NOT EXISTS exam_attempts (
+                id           INTEGER PRIMARY KEY AUTOINCREMENT,
+                exam_id      INTEGER NOT NULL,
+                student_key  TEXT NOT NULL,
+                answers      TEXT NOT NULL,
+                submitted_at TEXT NOT NULL
+            );
+
             CREATE TABLE IF NOT EXISTS invites (
                 id         INTEGER PRIMARY KEY AUTOINCREMENT,
                 code_hash  TEXT NOT NULL UNIQUE,
@@ -7122,6 +7144,17 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             and _is_owner(settings, user.id):
         await _broadcast_step(update, context, text)
         return
+    draft = context.user_data.get("exam_draft") if isinstance(context.user_data, dict) else None
+    if draft:
+        questions = exam_parse_questions(text)
+        if not questions:
+            await _send(message, "مقدرتش أقرا أسئلة. ابعت كل سؤال في سطر.\n" + EXAM_HOWTO)
+            return
+        exam_id = exam_create(user.id, draft.get("title") or "امتحان", questions)
+        context.user_data.pop("exam_draft", None)
+        await _send(message, f"سجلت امتحان «{draft.get('title')}» بـ{_ar_num(len(questions))} سؤال (#{exam_id}).\n"
+                             "اكتب /exam open وأنا أطلعلك اللينك.")
+        return
     if len(text) <= 1 or not re.search(r"[\w\u0600-\u06ff]", text):
         # نقطة أو حرف واحد: مش سكوت، بنسأل توضيح
         await _send(message, "مش فاهم قصدك، وضّحلي 🙏")
@@ -7498,6 +7531,12 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         bump(user.id, "msgs")
         log.info("SANAD_NOTE saved u=%s id=%s chars=%d", uid_tag(user.id), note_id, len(body))
         await _send(message, f"سجلتها ✅ (#{note_id})\n/notes بيوريك كل ملاحظاتك.")
+        return
+
+    # طلب فيه أكتر من حاجة: يتنفذ خطوة خطوة قبل أي راوتر بيمسك حاجة واحدة منه
+    if _looks_like_task(text):
+        await _with_progress(message, "بجهّز الخطوات…",
+                             lambda: _handle_task(update, context, text))
         return
 
     if _wants_reminder(text):
@@ -8074,6 +8113,49 @@ _draw_lock = asyncio.Lock()
 _draw_last = 0.0
 
 
+async def _image_prompt_en(settings: Settings, text: str) -> str:
+    """وصف الصورة بالإنجليزي — موديلات الرسم بتفهم الإنجليزي أحسن بكتير."""
+    raw = " ".join((text or "").split())
+    if not raw:
+        return ""
+    if not _ARABIC_RE.search(raw):
+        return raw
+    try:
+        reply = await chat(settings, "انت بتحوّل طلب رسم بالعربي لوصف إنجليزي قصير.",
+                           [], f"حوّل طلب الرسم ده لوصف إنجليزي في سطر واحد، من غير شرح:\n{raw}",
+                           max_tokens=80, profile="fast")
+        line = " ".join(_plain(reply.text).split())
+        return line[:300] if line and not _ARABIC_RE.search(line) else raw
+    except Exception as exc:  # noqa: BLE001
+        log.info("SANAD_DRAW prompt_en_failed %s", type(exc).__name__)
+        return raw
+
+
+async def _draw_cloudflare(settings: Settings, prompt: str) -> bytes | None:
+    """بديل مجاني: Cloudflare Workers AI (flux-schnell) لو المفاتيح موجودة."""
+    if not (settings.cf_account_id and settings.cf_api_token):
+        return None
+    url = (f"https://api.cloudflare.com/client/v4/accounts/{settings.cf_account_id}"
+           "/ai/run/@cf/black-forest-labs/flux-1-schnell")
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(60.0, connect=15.0)) as client:
+            resp = await client.post(url, headers={"Authorization": f"Bearer {settings.cf_api_token}"},
+                                     json={"prompt": prompt[:900]})
+            if resp.status_code != 200:
+                log.info("SANAD_DRAW cf_status=%s", resp.status_code)
+                return None
+            payload = resp.json()
+            result = payload.get("result") or {}
+            b64 = result.get("image") if isinstance(result, dict) else None
+            if b64:
+                import base64
+                data = base64.b64decode(b64)
+                return data if draw_tools.is_image("image/png", data) else None
+    except Exception as exc:  # noqa: BLE001
+        log.info("SANAD_DRAW cf_failed %s", type(exc).__name__)
+    return None
+
+
 async def _draw_image(update: Update, context: ContextTypes.DEFAULT_TYPE, prompt: str,
                       text: str) -> None:
     """ارسملي … : توليد صورة عبر Pollinations وإرسالها كصورة."""
@@ -8082,7 +8164,8 @@ async def _draw_image(update: Update, context: ContextTypes.DEFAULT_TYPE, prompt
     message = update.effective_message
     user = update.effective_user
     width, height = draw_tools.size_from(text)
-    url = draw_tools.build_url(prompt, width, height)
+    prompt_en = await _image_prompt_en(settings, prompt)
+    url = draw_tools.build_url(prompt_en or prompt, width, height)
     started = time.perf_counter()
     async with _draw_lock:
         wait_for = draw_tools.FREE_COOLDOWN_SECONDS - (time.time() - _draw_last)
@@ -8102,14 +8185,22 @@ async def _draw_image(update: Update, context: ContextTypes.DEFAULT_TYPE, prompt
                 body = data if status != 200 else b""
         except (httpx.TimeoutException, httpx.HTTPError) as exc:
             log.warning("SANAD_DRAW failed err=%s", type(exc).__name__)
-            await _send(message, draw_tools.FAIL_LINE)
-            return
+            data = await _draw_cloudflare(settings, prompt_en or prompt) or b""
+            if not data:
+                await _send(message, draw_tools.FAIL_LINE)
+                return
+            status, content_type = 200, "image/png"
         if draw_tools.is_free_limit(status, body):
-            seconds = draw_tools.retry_after(body)
-            _draw_last = time.time() - (draw_tools.FREE_COOLDOWN_SECONDS - seconds)
-            log.info("SANAD_DRAW limit status=%s retry_s=%d", status, seconds)
-            await _send(message, draw_tools.LIMIT_LINE.format(seconds=seconds))
-            return
+            alt = await _draw_cloudflare(settings, prompt_en or prompt)
+            if alt:
+                data, status, content_type = alt, 200, "image/png"
+                log.info("SANAD_DRAW fallback=cloudflare")
+            else:
+                seconds = draw_tools.retry_after(body)
+                _draw_last = time.time() - (draw_tools.FREE_COOLDOWN_SECONDS - seconds)
+                log.info("SANAD_DRAW limit status=%s retry_s=%d", status, seconds)
+                await _send(message, draw_tools.LIMIT_LINE.format(seconds=seconds))
+                return
         if status != 200 or not draw_tools.is_image(content_type, data):
             log.warning("SANAD_DRAW bad_response status=%s type=%s bytes=%d",
                         status, content_type[:40], len(data))
@@ -12623,6 +12714,390 @@ async def _voice_file(text: str):
     return mp3 if mp3.exists() and mp3.stat().st_size > 0 else None
 
 
+TASK_PLAN_SYSTEM = """انت مخطط مهام. هتاخد طلب المستخدم وتطلع خطة JSON بس، من غير أي كلام تاني.
+
+الأدوات المتاحة:
+- {"tool": "remind", "text": "اللي يتفكر بيه", "when": "النص الزمني زي بكرة ٥ العصر"}
+- {"tool": "note", "text": "نص الملاحظة"}
+- {"tool": "search", "query": "بحث في النت"}
+- {"tool": "weather", "city": "اسم المدينة"}
+- {"tool": "convert", "text": "تحويل وحدات زي 5 كلم لمتر"}
+
+قواعد:
+- خطوتين لـ٤ بالكتير، وكل خطوة أداة واحدة بس.
+- لو الطلب حاجة واحدة، خطة بخطوة واحدة.
+- لو مفيش أداة مناسبة، ارجع {"steps": []}.
+- ممنوع أي شرح أو نص برة الـJSON."""
+
+TASK_TOOLS = ("remind", "note", "search", "weather", "convert")
+
+
+def _task_steps(text: str) -> list[dict]:
+    """يقرا خطة JSON من رد الموديل، ويتأكد إنها أدوات معروفة بس."""
+    raw = (text or "").strip()
+    start, end = raw.find("{"), raw.rfind("}")
+    if start < 0 or end <= start:
+        return []
+    try:
+        data = json.loads(raw[start:end + 1])
+    except (ValueError, TypeError):
+        return []
+    steps = data.get("steps")
+    if not isinstance(steps, list):
+        return []
+    clean = []
+    for step in steps[:4]:
+        if not isinstance(step, dict):
+            continue
+        tool = str(step.get("tool") or "").strip().lower()
+        if tool in TASK_TOOLS:
+            clean.append(step)
+    return clean
+
+
+async def _run_task_step(settings: Settings, user_id: int, step: dict) -> str:
+    """ينفّذ خطوة واحدة ويرجع سطر نتيجتها."""
+    tool = str(step.get("tool")).lower()
+    if tool == "remind":
+        body = str(step.get("text") or "").strip()[:300]
+        when = str(step.get("when") or "").strip()
+        parsed = _parse_reminder_local(f"{when} {body}".strip()) if when else None
+        if not parsed:
+            return "التذكير: مش فاهم الوقت، قولي بكرة ٥ أو الجمعة الصبح ٩."
+        due, label = parsed
+        rid = add_reminder(user_id, label or body, due)
+        when_ar = human_when(datetime.fromtimestamp(due, CAIRO))
+        return f"فكرتك: {label or body} — {when_ar} (#{rid})"
+    if tool == "note":
+        body = str(step.get("text") or "").strip()
+        if not body:
+            return "الملاحظة: مفيش نص."
+        nid = add_note(user_id, body)
+        return f"حفظت الملاحظة (#{nid}): {body[:80]}"
+    if tool == "search":
+        query = str(step.get("query") or "").strip()
+        if not query:
+            return "البحث: مفيش كلمة بحث."
+        results = await web_search(settings, query)
+        if not results:
+            return f"البحث عن «{query}»: مفيش نتايج."
+        top = results[0]
+        return f"البحث عن «{query}»: {top.title} — {top.url}"
+    if tool == "weather":
+        city = str(step.get("city") or "").strip()
+        if not city:
+            return "الطقس: مفيش مدينة."
+        return "الطقس: " + (await tool_weather(city, "ar"))
+    if tool == "convert":
+        raw = str(step.get("text") or "").strip()
+        if not raw or daily_tools is None:
+            return "التحويل: مفيش حاجة أحوّلها."
+        out = daily_tools.handle(raw)
+        return f"التحويل: {out}" if out else "التحويل: مش فاهم الوحدات دي."
+    return ""
+
+
+def _looks_like_task(text: str) -> bool:
+    """طلب فيه أكتر من حاجة يتعمل، مش سؤال."""
+    low = (text or "").strip().casefold()
+    if len(low) < 8:
+        return False
+    verbs = ("اعمل", "جهّز", "جهز", "نظّم", "نظم", "رتب", "خطط", "خطّط")
+    joined = (" و ", " كمان ", " وبعدين ", " ثم ")
+    return any(v in low for v in verbs) and (sum(low.count(j) for j in joined) >= 1
+                                             or "و" in low)
+
+
+async def _handle_task(update: Update, context: ContextTypes.DEFAULT_TYPE, text: str) -> None:
+    """وضع تنفيذ المهام: خطة من الموديل، تنفيذ محلي، وسطر ملخص."""
+    settings = _settings(context)
+    message = update.effective_message
+    user = update.effective_user
+    try:
+        reply = await chat(settings, TASK_PLAN_SYSTEM, [],
+                           f"طلب المستخدم: {text}", max_tokens=300, profile="smart")
+        steps = _task_steps(reply.text)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("SANAD_TASK plan_failed %s", type(exc).__name__)
+        steps = []
+    if not steps:
+        await _answer(update, context,
+                      chat_system(user_name=user.first_name, mode=get_persona(user.id)),
+                      text, max_tokens=400, model_profile="smart")
+        return
+    lines = []
+    for step in steps:
+        try:
+            line = await _run_task_step(settings, user.id, step)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("SANAD_TASK step_failed tool=%s err=%s", step.get("tool"), type(exc).__name__)
+            line = f"{step.get('tool')}: مش قادر أنفّذها دلوقتي."
+        if line:
+            lines.append("• " + line)
+    await _send(message, "نفّذت اللي طلبته:\n" + "\n".join(lines))
+    log.info("SANAD_TASK steps=%d", len(lines))
+
+
+# ======================================================================
+# امتحانات: لينك مؤقت، الطالب بيجاوب، والمدرس بيشوف النتايج
+# ======================================================================
+
+EXAM_HOWTO = ("ابعت الأسئلة كل سؤال في سطر. لو عايز اختيارات اكتبها بعد علامة | "
+              "وحط * قبل الاختيار الصح:\n"
+              "عاصمة مصر؟ | *القاهرة | اسكندرية | طنطا\n"
+              "اشرح الفرق بين الحرارة والضغط (سؤال مقالي)")
+EXAM_MAX_QUESTIONS = 40
+
+
+def exam_public_base() -> str:
+    """عنوان الموقع اللي اللينك بيتبني عليه."""
+    for key in ("SANAD_PUBLIC_URL", "RENDER_EXTERNAL_URL"):
+        value = (os.getenv(key) or "").strip().rstrip("/")
+        if value:
+            return value if value.startswith("http") else "https://" + value
+    return ""
+
+
+def exam_parse_questions(text: str) -> list[dict]:
+    """كل سطر سؤال؛ والاختيارات بعد | — والنجمة بتعلّم الصح."""
+    out = []
+    for raw in (text or "").splitlines():
+        line = raw.strip(" -•\t")
+        if not line:
+            continue
+        parts = [p.strip() for p in line.split("|")]
+        question = parts[0][:400]
+        if not question:
+            continue
+        options, correct = [], None
+        for opt in parts[1:]:
+            if not opt:
+                continue
+            if opt.startswith("*"):
+                correct = len(options)
+                opt = opt[1:].strip()
+            options.append(opt[:200])
+        out.append({"q": question, "options": options, "correct": correct})
+        if len(out) >= EXAM_MAX_QUESTIONS:
+            break
+    return out
+
+
+def exam_create(owner_id: int, title: str, questions: list[dict]) -> int:
+    with _lock:
+        cur = _db().execute(
+            "INSERT INTO exams(owner_id, title, questions, created_at) VALUES(?,?,?,?)",
+            (int(owner_id), (title or "امتحان")[:120], json.dumps(questions, ensure_ascii=False),
+             now_iso()))
+        _db().commit()
+        return int(cur.lastrowid)
+
+
+def exam_open(exam_id: int, ttl_hours: int = 24) -> str:
+    """بيطلّع توكن جديد للامتحان ويرجّعه (المخزّن hash بس)."""
+    token = secrets.token_urlsafe(24)
+    digest = hashlib.sha256(token.encode("utf-8")).hexdigest()
+    closes = _invite_iso(time.time() + max(1, ttl_hours) * 3600)
+    with _lock:
+        _db().execute("UPDATE exams SET token_hash = ?, closes_at = ?, closed = 0 WHERE id = ?",
+                      (digest, closes, int(exam_id)))
+        _db().commit()
+    return token
+
+
+def exam_by_token(token: str) -> dict | None:
+    digest = hashlib.sha256((token or "").encode("utf-8")).hexdigest()
+    with _lock:
+        row = _db().execute("SELECT * FROM exams WHERE token_hash = ?", (digest,)).fetchone()
+    if not row:
+        return None
+    exam = dict(row)
+    exam["questions"] = json.loads(exam["questions"] or "[]")
+    return exam
+
+
+def exam_is_open(exam: dict) -> tuple[bool, str]:
+    if int(exam.get("closed") or 0):
+        return False, "الامتحان ده اتقفل."
+    closes = exam.get("closes_at")
+    if closes and str(closes) <= now_iso():
+        return False, "وقت الامتحان ده خلص."
+    return True, ""
+
+
+def exam_submit(exam_id: int, student_key: str, answers: dict) -> int:
+    with _lock:
+        cur = _db().execute(
+            "INSERT INTO exam_attempts(exam_id, student_key, answers, submitted_at) VALUES(?,?,?,?)",
+            (int(exam_id), student_key[:64], json.dumps(answers, ensure_ascii=False), now_iso()))
+        _db().commit()
+        return int(cur.lastrowid)
+
+
+def exam_attempts(exam_id: int) -> list[dict]:
+    with _lock:
+        rows = _db().execute(
+            "SELECT * FROM exam_attempts WHERE exam_id = ? ORDER BY id", (int(exam_id),)).fetchall()
+    out = []
+    for row in rows:
+        item = dict(row)
+        item["answers"] = json.loads(item["answers"] or "{}")
+        out.append(item)
+    return out
+
+
+def exam_html(title: str, questions: list[dict], token: str, note: str = "") -> bytes:
+    """صفحة الطالب: عربي RTL، من غير أي ملفات خارجية."""
+    import html as _html
+    parts = [f"<!doctype html><html lang='ar' dir='rtl'><head><meta charset='utf-8'>"
+             f"<meta name='viewport' content='width=device-width,initial-scale=1'>"
+             f"<meta name='robots' content='noindex,nofollow'>"
+             f"<title>{_html.escape(title)}</title>"
+             "<style>*{box-sizing:border-box}"
+             "body{font-family:system-ui,Tahoma,sans-serif;margin:0;padding:18px 14px;"
+             "background:#faf8f3;color:#222;line-height:1.6}"
+             "main{max-width:680px;margin:auto}h1{font-size:21px;margin:0 0 14px}"
+             "fieldset{border:1px solid #ddd;background:#fff;border-radius:12px;"
+             "margin:0 0 14px;padding:10px 14px 14px}"
+             "legend{font-weight:600;padding:0 8px;font-size:16px}"
+             "label{display:block;margin:8px 0;padding:4px 2px}"
+             "textarea{width:100%;padding:10px;border:1px solid #ccc;border-radius:8px;"
+             "font-family:inherit;font-size:15px}"
+             "button{width:100%;margin-top:6px;padding:14px;border:0;border-radius:12px;"
+             "background:#2e7d32;color:#fff;font-size:17px;font-weight:600}"
+             "p.note{color:#8a6d3b;margin:0 0 12px}</style></head><body><main>"]
+    parts.append(f"<h1>{_html.escape(title)}</h1>")
+    if note:
+        parts.append(f"<p class='note'>{_html.escape(note)}</p>")
+    parts.append(f"<form method='post' action='/e/{_html.escape(token)}'>")
+    for i, item in enumerate(questions):
+        parts.append(f"<fieldset><legend>{i + 1}. {_html.escape(item.get('q', ''))}</legend>")
+        options = item.get("options") or []
+        if options:
+            for j, opt in enumerate(options):
+                parts.append(f"<label><input type='radio' name='q{i}' value='{j}'> "
+                             f"{_html.escape(opt)}</label>")
+        else:
+            parts.append(f"<textarea name='q{i}' rows='3' placeholder='اكتب إجابتك'></textarea>")
+        parts.append("</fieldset>")
+    parts.append("<button type='submit'>سلّم الإجابة</button></form></main></body></html>")
+    return "".join(parts).encode("utf-8")
+
+
+async def cmd_exam(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """امتحانات: new / open / close / results / list."""
+    settings = _settings(context)
+    message = update.effective_message
+    user = update.effective_user
+    args = [a.strip() for a in (context.args or []) if a.strip()]
+    action = (args[0].casefold() if args else "")
+
+    if action == "new":
+        title = " ".join(args[1:]).strip() or "امتحان"
+        context.user_data["exam_draft"] = {"title": title}
+        await _send(message, f"تمام، امتحان «{title}».\n{EXAM_HOWTO}")
+        return
+    if action == "open":
+        with _lock:
+            row = _db().execute("SELECT * FROM exams WHERE owner_id = ? ORDER BY id DESC LIMIT 1",
+                                (int(user.id),)).fetchone()
+        if not row:
+            await _send(message, "مفيش امتحان متسجل. ابدأ بـ /exam new اسم الامتحان.")
+            return
+        base = exam_public_base()
+        if not base:
+            await _send(message, "محتاج عنوان الموقع في SANAD_PUBLIC_URL عشان أقدر أبني اللينك.")
+            return
+        token = exam_open(int(row["id"]), settings.exam_ttl_hours)
+        link = f"{base}/e/{token}"
+        await _send(message, f"الامتحان «{row['title']}» فتح ✅\n"
+                             f"ابعت اللينك ده للطلبة:\n{link}\n"
+                             f"شغال {_ar_num(settings.exam_ttl_hours)} ساعة، وتقدر تقفله في أي وقت بـ /exam close.")
+        return
+    if action == "close":
+        with _lock:
+            row = _db().execute("SELECT id, title FROM exams WHERE owner_id = ? ORDER BY id DESC LIMIT 1",
+                                (int(user.id),)).fetchone()
+            if row:
+                _db().execute("UPDATE exams SET closed = 1, token_hash = NULL WHERE id = ?", (int(row["id"]),))
+                _db().commit()
+        if not row:
+            await _send(message, "مفيش امتحان تقفله.")
+            return
+        await _send(message, f"قفلت «{row['title']}». اللينك مبقاش شغال.")
+        return
+    if action == "results":
+        with _lock:
+            row = _db().execute("SELECT * FROM exams WHERE owner_id = ? ORDER BY id DESC LIMIT 1",
+                                (int(user.id),)).fetchone()
+        if not row:
+            await _send(message, "مفيش امتحان متسجل.")
+            return
+        attempts = exam_attempts(int(row["id"]))
+        questions = json.loads(row["questions"] or "[]")
+        if not attempts:
+            await _send(message, f"«{row['title']}»: مفيش إجابات لسه.")
+            return
+        lines = [f"«{row['title']}» — {_ar_num(len(attempts))} إجابة."]
+        for n, attempt in enumerate(attempts, 1):
+            answers = attempt["answers"]
+            correct = 0
+            total = 0
+            for i, q in enumerate(questions):
+                if q.get("correct") is None:
+                    continue
+                total += 1
+                if str(answers.get(f"q{i}")) == str(q["correct"]):
+                    correct += 1
+            score = f" — {_ar_num(correct)}/{_ar_num(total)}" if total else ""
+            lines.append(f"• إجابة {_ar_num(n)}{score} — {str(attempt['submitted_at'])[:16]}")
+        csv_lines = ["attempt,submitted_at," + ",".join(f"q{i + 1}" for i in range(len(questions)))]
+        for n, attempt in enumerate(attempts, 1):
+            row_cells = [str(n), str(attempt["submitted_at"])[:19]]
+            for i in range(len(questions)):
+                row_cells.append(str(attempt["answers"].get(f"q{i}", "")).replace(",", " "))
+            csv_lines.append(",".join(row_cells))
+        data = ("\ufeff" + "\n".join(csv_lines)).encode("utf-8")
+        await _send(message, "\n".join(lines))
+        try:
+            await message.reply_document(document=io.BytesIO(data), filename="نتايج-الامتحان.csv",
+                                         caption="كل الإجابات في ملف.")
+        except TelegramError as exc:
+            log.warning("SANAD_EXAM csv_failed %s", type(exc).__name__)
+        return
+    with _lock:
+        rows = _db().execute("SELECT id, title, closed, closes_at FROM exams WHERE owner_id = ?"
+                             " ORDER BY id DESC LIMIT 5", (int(user.id),)).fetchall()
+    if not rows:
+        await _send(message, "مفيش امتحانات. ابدأ بـ /exam new اسم الامتحان.\n" + EXAM_HOWTO)
+        return
+    lines = ["امتحاناتك:"]
+    for row in rows:
+        state = "مقفول" if row["closed"] else f"مفتوح لحد {str(row['closes_at'] or '-')[:16]}"
+        lines.append(f"• #{row['id']} {row['title']} — {state}")
+    lines.append("/exam open لفتح واحد، /exam close لقفله، /exam results للنتايج.")
+    await _send(message, "\n".join(lines))
+
+
+async def cmd_say(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """«/قول أي كلام» — سند يقولها بصوته. من غير نص → بيقول آخر رد."""
+    message = update.effective_message
+    user = update.effective_user
+    wanted = " ".join(context.args or []).strip()
+    if not wanted:
+        turns, _ = mem_recall(user.id, 4)
+        last = next((t for role, t in reversed(turns) if role == "model"), "")
+        wanted = _tts_plain(last, 400) if last else ""
+    if not wanted:
+        await _send(message, "اكتب اللي عايز أقوله بصوتي، مثال:\n`/قول صباح الخير يا مصطفى`")
+        return
+    if len(wanted) > 900:
+        await _send(message, "النص طويل على الصوت. خليه أقل من ٩٠٠ حرف وأنا أقوله.")
+        return
+    await _typing(context, message.chat_id)
+    await _send_voice(message, wanted)
+
+
 async def _send_voice(message, text: str) -> bool:
     path = await _voice_file(text)
     if path is None:
@@ -12931,6 +13406,8 @@ def register(app: Application) -> None:
     app.add_handler(CommandHandler("devdone", cmd_devdone))
     app.add_handler(CommandHandler("devreject", cmd_devreject))
     app.add_handler(CommandHandler("video", cmd_video))
+    app.add_handler(CommandHandler("exam", cmd_exam))
+    app.add_handler(CommandHandler("say", cmd_say))
     app.add_handler(CommandHandler("remind", cmd_remind))
     app.add_handler(CommandHandler("reminders", cmd_reminders))
     app.add_handler(CommandHandler("unremind", cmd_unremind))
@@ -14307,6 +14784,46 @@ def _intent_probe(questions: list[str]) -> tuple[int, bytes]:
 
 
 class _HealthHandler(BaseHTTPRequestHandler):
+    def _exam_reply(self, status: int, note: str, body: bytes) -> None:
+        self.send_response(status)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("X-Robots-Tag", "noindex, nofollow")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_POST(self) -> None:  # noqa: N802
+        path, _, _query = self.path.partition("?")
+        if not path.startswith("/e/"):
+            self._exam_reply(404, "not found", b"<h1>404</h1>")
+            return
+        token = path[3:].strip("/")
+        exam = exam_by_token(token)
+        if exam is None:
+            self._exam_reply(404, "اللينك ده مش شغال.", "<h1>اللينك ده مش شغال</h1>".encode())
+            return
+        is_open, why = exam_is_open(exam)
+        if not is_open:
+            self._exam_reply(410, why, f"<h1>{why}</h1>".encode())
+            return
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+            raw = self.rfile.read(min(length, 200_000)).decode("utf-8", "replace")
+            form = urllib.parse.parse_qs(raw, keep_blank_values=True)
+        except Exception:  # noqa: BLE001
+            self._exam_reply(400, "مش قادر أقرا الإجابة.", "<h1>جرّب تاني</h1>".encode())
+            return
+        answers = {key: (values[0] if values else "")[:1000] for key, values in form.items()
+                   if key.startswith("q") and key[1:].isdigit()}
+        if not answers:
+            self._exam_reply(400, "مفيش إجابات.", "<h1>مفيش إجابات</h1>".encode())
+            return
+        student = (self.headers.get("X-Forwarded-For") or self.client_address[0] or "")[:64]
+        exam_submit(int(exam["id"]), student, answers)
+        log.info("SANAD_EXAM submit exam=%s answers=%d", exam["id"], len(answers))
+        self._exam_reply(200, "تم", "<h1>تم تسليم إجابتك ✅</h1><p>تقدر تقفل الصفحة.</p>".encode())
+
     def do_GET(self) -> None:  # noqa: N802
         path, _, query = self.path.partition("?")
         if path.rstrip("/") == "/selftest":
@@ -14326,6 +14843,18 @@ class _HealthHandler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
+            return
+        if path.startswith("/e/"):
+            token = path[3:].strip("/")
+            exam = exam_by_token(token)
+            if exam is None:
+                self._exam_reply(404, "اللينك ده مش شغال.", "<h1>اللينك ده مش شغال</h1>".encode())
+                return
+            is_open, why = exam_is_open(exam)
+            if not is_open:
+                self._exam_reply(410, why, f"<h1>{why}</h1>".encode())
+                return
+            self._exam_reply(200, "امتحان", exam_html(exam["title"], exam["questions"], token))
             return
         if path.rstrip("/") == "/logtest":
             params = urllib.parse.parse_qs(query)

@@ -45,6 +45,7 @@ class Msg:
         self.sent: list[str] = []
         self.docs: list[tuple[str, bytes]] = []
         self.photos: list[bytes] = []
+        self.voices: list[bytes] = []
 
     async def reply_text(self, text, **kw):
         self.sent.append(str(text))
@@ -71,6 +72,22 @@ class Msg:
         except Exception:  # noqa: BLE001
             data = b""
         self.photos.append(data)
+        return SimpleNamespace(message_id=1)
+
+    async def reply_voice(self, voice=None, caption=None, **kw):
+        try:
+            data = voice.read() if hasattr(voice, "read") else b""
+        except Exception:  # noqa: BLE001
+            data = b""
+        self.voices.append(data)
+        return SimpleNamespace(message_id=1)
+
+    async def reply_audio(self, audio=None, caption=None, **kw):
+        try:
+            data = audio.read() if hasattr(audio, "read") else b""
+        except Exception:  # noqa: BLE001
+            data = b""
+        self.voices.append(data)
         return SimpleNamespace(message_id=1)
 
     async def reply_video(self, video=None, caption=None, **kw):
@@ -156,7 +173,7 @@ def _img(seed: int = 0, w: int = 600, h: int = 800) -> bytes:
 RESULTS: list[tuple[str, str, str, str]] = []
 
 _PROVIDER_DOWN = ("خدمة الرد مش متاحة", "حصة خدمة الذكاء الاصطناعي", "البوت لسه بيتظبط",
-                  "مش قادر أوصل", "provider_unavailable")
+                  "مش قادر أوصل", "provider_unavailable", "الصوت مش راضي يتسجل")
 
 
 def _provider_down(text: str) -> bool:
@@ -256,6 +273,68 @@ async def main() -> int:
     await _run("اسم", "انت مش فاكر اسمي؟", bot.on_text,
                lambda upd, got: ("•" not in got and "فاكره عنك" not in got, "تقرير ذاكرة"))
     await _run("هزار", "روح نام يا سند", bot.on_text, _nonempty)
+    # ---------- امتحان: إنشاء، فتح لينك، تسليم، نتايج ----------
+    async def _exam_flow(upd, ctx):
+        import os as _os
+        _os.environ.setdefault("SANAD_PUBLIC_URL", "https://example.invalid")
+        ctx.args = ["new", "تجربة"]
+        await bot.cmd_exam(upd, ctx)           # /exam new
+        ctx.args = []
+        draft = Upd(OWNER, "عاصمة مصر؟ | *القاهرة | اسكندرية\nاشرح الفرق بين الحرارة والضغط")
+        await bot.on_text(draft, ctx)          # الأسئلة
+        opened = Upd(OWNER, "/exam open")
+        ctx.args = ["open"]
+        await bot.cmd_exam(opened, ctx)
+        upd.effective_message.sent.extend(opened.effective_message.sent)
+
+    def _exam_check(upd, got):
+        if "https://example.invalid/e/" not in got:
+            return False, "مفيش لينك"
+        token = got.split("/e/")[-1].split()[0]
+        exam = bot.exam_by_token(token)
+        if exam is None:
+            return False, "التوكن مش موجود"
+        bot.exam_submit(int(exam["id"]), "check", {"q0": "0", "q1": "نص"})
+        attempts = bot.exam_attempts(int(exam["id"]))
+        return (len(attempts) >= 1, f"{len(attempts)} إجابة")
+
+    await _run("امتحان", "/exam new تجربة", _exam_flow, _exam_check, uid=OWNER)
+
+    # ---------- تنفيذ مهمة ----------
+    async def _task(upd, ctx):
+        await bot.on_text(upd, ctx)
+
+    def _task_check(upd, got):
+        return ("فكرتك" in got or "حفظت الملاحظة" in got, "مفيش تنفيذ")
+
+    await _run("تنفيذ مهمة", "اعمل حاجتين: فكرني بكرة ٥ أكلم محمد واكتب نوت الاجتماع",
+               _task, _task_check)
+
+    # ---------- صوت على الطلب ----------
+    async def _say(upd, ctx):
+        await bot.cmd_say(upd, ctx)
+
+    def _say_check(upd, got):
+        voices = getattr(upd.effective_message, "voices", [])
+        if voices:
+            return True, f"{len(voices[-1])} bytes"
+        return (False, "مفيش صوت")
+
+    await _run("صوت على الطلب", "/قول صباح الخير يا مصطفى", _say, _say_check)
+
+    # ---------- رسم صورة ----------
+    async def _draw(upd, ctx):
+        await bot.on_text(upd, ctx)
+
+    def _draw_check(upd, got):
+        photos = upd.effective_message.photos
+        if not photos:
+            return False, "مفيش صورة"
+        data = photos[-1]
+        return (len(data) > 5000, f"{len(data)} bytes")
+
+    await _run("رسم صورة", "ارسم قطة بتشرب شاي", _draw, _draw_check)
+
     await _run("بحث بمصادر", "سعر الدولار النهاردة مقابل الجنيه",
                lambda u, c: bot._handle_search_chat(u, c, u.effective_message.text),
                lambda upd, got: ("[" in got and ("http" in got or "المصادر" in got),
