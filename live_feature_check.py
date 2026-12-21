@@ -420,6 +420,19 @@ async def main() -> int:
 
     await _run("ملزمة", "ملف ملزمة فيزياء", _study_flow, _study_check, uid=OWNER)
 
+    # ---------- مواعيد الامتحانات ----------
+    async def _dates_flow(upd, ctx):
+        import datetime as _dt
+        day = (_dt.date.today() + _dt.timedelta(days=14)).isoformat()
+        ctx.args = ["add", "فيزياء", day]
+        await bot.cmd_dates(upd, ctx)
+
+    def _dates_check(upd, got):
+        return ("سجلت امتحان" in got and "هفكرك" in got,
+                "" if "سجلت امتحان" in got else "الموعد ماتسجلش")
+
+    await _run("مواعيد", "/dates add فيزياء", _dates_flow, _dates_check, uid=OWNER)
+
     # ---------- مكتبة المواد ----------
     async def _library_flow(upd, ctx):
         bot.lesson_save(OWNER, "حرارة", "ملخص", ["قسم"], subject="فيزياء", doctor="د. أحمد")

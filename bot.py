@@ -791,6 +791,17 @@ def init(data_dir: str) -> None:
             );
 
             -- الانضمام بالدعوات: الكود بيتحفظ hash بس، مفيش كود صريح في القاعدة
+            -- مواعيد امتحانات: التاريخ وثلاث تذكيرات قبلها
+            CREATE TABLE IF NOT EXISTS exam_dates (
+                id         INTEGER PRIMARY KEY AUTOINCREMENT,
+                owner_id   INTEGER NOT NULL,
+                subject    TEXT NOT NULL,
+                exam_on    TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_exam_dates_owner ON exam_dates(owner_id, exam_on);
+
             -- كروت مراجعة: أسئلة من الملازم بتتفتح كل يومين
             CREATE TABLE IF NOT EXISTS review_cards (
                 id         INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -13661,6 +13672,162 @@ def library_subjects(owner_id: int) -> list[tuple[str, int]]:
     return [(row["name"], int(row[1])) for row in rows]
 
 
+# ======================================================================
+# مواعيد الامتحانات: تذكير قبلها بأسبوع وتلات أيام ويوم
+# ======================================================================
+
+EXAM_DATE_OFFSETS = (7, 3, 1)
+EXAM_REMIND_HOUR = 9        # ٩ الصبح بتوقيت القاهرة
+_AR_MONTHS = {"يناير": 1, "فبراير": 2, "مارس": 3, "أبريل": 4, "ابريل": 4, "مايو": 5,
+              "يونيو": 6, "يوليو": 7, "أغسطس": 8, "اغسطس": 8, "سبتمبر": 9,
+              "أكتوبر": 10, "اكتوبر": 10, "نوفمبر": 11, "ديسمبر": 12}
+
+
+def exam_date_parse(text: str) -> tuple[str, str]:
+    """«فيزياء 2026-01-15» أو «فيزياء 15/1» أو «فيزياء ١٥ يناير» → (المادة, YYYY-MM-DD)."""
+    raw = (text or "").strip().translate(str.maketrans("٠١٢٣٤٥٦٧٨٩", "0123456789"))
+    if not raw:
+        return "", ""
+    today = datetime.now(CAIRO).date()
+    iso = re.search(r"(\d{4})-(\d{1,2})-(\d{1,2})", raw)
+    slash = re.search(r"(\d{1,2})[/.](\d{1,2})(?:[/.](\d{2,4}))?", raw)
+    named = None
+    for name, month in _AR_MONTHS.items():
+        found = re.search(r"(\d{1,2})\s*" + name, raw)
+        if found:
+            named = (int(found.group(1)), month)
+            break
+    day = month = year = 0
+    if iso:
+        year, month, day = int(iso.group(1)), int(iso.group(2)), int(iso.group(3))
+    elif slash:
+        day, month = int(slash.group(1)), int(slash.group(2))
+        year = int(slash.group(3)) if slash.group(3) else 0
+        if year and year < 100:
+            year += 2000
+    elif named:
+        day, month = named
+    else:
+        return "", ""
+    if not year:
+        year = today.year
+    try:
+        parsed = datetime(year, month, day, tzinfo=CAIRO).date()
+    except ValueError:
+        return "", ""
+    if parsed < today and not iso:
+        # من غير سنة وعدّى: يبقى السنة الجاية
+        try:
+            parsed = datetime(year + 1, month, day, tzinfo=CAIRO).date()
+        except ValueError:
+            return "", ""
+    subject = re.sub(r"\d{4}-\d{1,2}-\d{1,2}|\d{1,2}[/.]\d{1,2}(?:[/.]\d{2,4})?", " ", raw)
+    for name in _AR_MONTHS:
+        subject = subject.replace(name, " ")
+    subject = re.sub(r"\s{2,}", " ", subject).strip(" -،,:")
+    return subject[:60], parsed.isoformat()
+
+
+def exam_date_save(owner_id: int, subject: str, exam_on: str) -> int:
+    with _lock:
+        cur = _db().execute(
+            "INSERT INTO exam_dates(owner_id, subject, exam_on, created_at) VALUES(?,?,?,?)",
+            (int(owner_id), subject[:60] or "امتحان", exam_on, now_iso()))
+        _db().commit()
+        return int(cur.lastrowid)
+
+
+def exam_dates(owner_id: int) -> list[dict]:
+    with _lock:
+        rows = _db().execute("SELECT * FROM exam_dates WHERE owner_id = ? ORDER BY exam_on",
+                             (int(owner_id),)).fetchall()
+    return [dict(r) for r in rows]
+
+
+def exam_date_delete(owner_id: int, date_id: int) -> bool:
+    with _lock:
+        cur = _db().execute("DELETE FROM exam_dates WHERE id = ? AND owner_id = ?",
+                            (int(date_id), int(owner_id)))
+        _db().commit()
+        return cur.rowcount > 0
+
+
+def exam_reminder_stamps(exam_on: str, now: float | None = None) -> list[tuple[int, int]]:
+    """(كام يوم قبل, epoch) للتذكيرات اللي لسه في المستقبل."""
+    now = time.time() if now is None else now
+    try:
+        exam_day = datetime.fromisoformat(exam_on).replace(tzinfo=CAIRO)
+    except ValueError:
+        return []
+    out = []
+    for days in EXAM_DATE_OFFSETS:
+        when = (exam_day - timedelta(days=days)).replace(hour=EXAM_REMIND_HOUR, minute=0,
+                                                         second=0, microsecond=0)
+        stamp = int(when.timestamp())
+        if stamp > now:
+            out.append((days, stamp))
+    return out
+
+
+def exam_date_days_left(exam_on: str) -> int:
+    try:
+        day = datetime.fromisoformat(exam_on).date()
+    except ValueError:
+        return 0
+    return (day - datetime.now(CAIRO).date()).days
+
+
+async def cmd_dates(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """«/dates» مواعيدك، «/dates add فيزياء 2026-01-15»، «/dates del 3»."""
+    message = update.effective_message
+    user = update.effective_user
+    args = [a.strip() for a in (context.args or []) if a.strip()]
+    action = (args[0].casefold() if args else "")
+
+    if action in ("del", "delete", "امسح", "احذف"):
+        if len(args) < 2 or not args[1].isdigit():
+            await _send(message, "اكتب رقم الموعد: /dates del 3")
+            return
+        if exam_date_delete(user.id, int(args[1])):
+            await _send(message, "اتمسح ✅")
+        else:
+            await _send(message, "مفيش موعد بالرقم ده.")
+        return
+
+    rest = " ".join(args[1:] if action in ("add", "ضيف", "أضف") else args).strip()
+    if rest:
+        subject, exam_on = exam_date_parse(rest)
+        if not exam_on:
+            await _send(message, "مفهمتش التاريخ. اكتبه كده: /dates add فيزياء 2026-01-15 "
+                                 "أو /dates add فيزياء 15/1 أو /dates add فيزياء ١٥ يناير")
+            return
+        date_id = exam_date_save(user.id, subject, exam_on)
+        left = exam_date_days_left(exam_on)
+        made = 0
+        for days, stamp in exam_reminder_stamps(exam_on):
+            add_reminder(user.id, f"امتحان {subject or 'مادة'} بعد {_ar_num(days)} أيام "
+                                  f"({exam_on}).", stamp)
+            made += 1
+        await _send(message, f"سجلت امتحان {subject or 'مادة'} يوم {exam_on} "
+                             f"(فاضل {_ar_num(max(0, left))} يوم). "
+                             f"هفكرك قبلها {_ar_num(made)} مرات: أسبوع، تلات أيام، ويوم.")
+        log.info("SANAD_DATES add=%s reminders=%s user=%s", date_id, made, uid_tag(user.id))
+        return
+
+    rows = exam_dates(user.id)
+    if not rows:
+        await _send(message, "مفيش مواعيد. اكتب: /dates add فيزياء 2026-01-15")
+        return
+    lines = ["مواعيد امتحاناتك:"]
+    for row in rows:
+        left = exam_date_days_left(row["exam_on"])
+        when = "النهاردة" if left == 0 else (f"فاضل {_ar_num(left)} يوم" if left > 0
+                                             else f"عدّى بـ{_ar_num(-left)} يوم")
+        lines.append(f"#{row['id']} {row['subject']} — {row['exam_on']} ({when})")
+    lines.append("/dates del رقم لمسح موعد.")
+    await _send(message, "\n".join(lines)[:3800])
+
+
 async def cmd_library(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """«/library» — مكتبتك، و«/library فيزياء» تفلتر، و«/library دوّر ضغط» تبحث."""
     message = update.effective_message
@@ -14306,6 +14473,7 @@ def register(app: Application) -> None:
     app.add_handler(CommandHandler("review", cmd_review))
     app.add_handler(CommandHandler("library", cmd_library))
     app.add_handler(CommandHandler("tag", cmd_tag))
+    app.add_handler(CommandHandler("dates", cmd_dates))
     app.add_handler(CommandHandler("pos", cmd_pos))
     app.add_handler(CommandHandler("exam", cmd_exam))
     app.add_handler(CommandHandler("say", cmd_say))
