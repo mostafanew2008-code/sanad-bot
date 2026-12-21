@@ -172,7 +172,7 @@ def _img(seed: int = 0, w: int = 600, h: int = 800) -> bytes:
 
 RESULTS: list[tuple[str, str, str, str]] = []
 
-_PROVIDER_DOWN = ("خدمة الرد مش متاحة", "حصة خدمة الذكاء الاصطناعي", "البوت لسه بيتظبط",
+_PROVIDER_DOWN = ("خدمة الرد مش متاحة", "مقدرتش أطلع الملخص", "حصة خدمة الذكاء الاصطناعي", "البوت لسه بيتظبط",
                   "مش قادر أوصل", "provider_unavailable", "الصوت مش راضي يتسجل")
 
 
@@ -368,6 +368,19 @@ async def main() -> int:
         await bot.cmd_pos(upd, ctx)
 
     await _run("كاشير", "/pos today", _pos_flow, _has("مبيعات", "شاي"), uid=OWNER)
+
+    # ---------- ملزمة: تلخيص وأسئلة ----------
+    study_text = ("الحرارة شكل من أشكال الطاقة، وبتنتقل من الجسم الأسخن للأبرد لحد ما يتساوى "
+                  "الاتنين. الضغط هو القوة المؤثرة على وحدة المساحة. ") * 6
+
+    async def _study_flow(upd, ctx):
+        await bot._lesson_pack(upd, ctx, study_text, title="فيزياء")
+
+    def _study_check(upd, got):
+        missing = [n for n in ("الملخص", "النقاط", "سؤال") if n not in got]
+        return (not missing, "" if not missing else "ناقص: " + ",".join(missing))
+
+    await _run("ملزمة", "ملف ملزمة فيزياء", _study_flow, _study_check, uid=OWNER)
 
     # ---------- تنفيذ مهمة ----------
     async def _task(upd, ctx):

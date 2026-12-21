@@ -843,6 +843,21 @@ def init(data_dir: str) -> None:
             );
 
             -- الانضمام بالدعوات: الكود بيتحفظ hash بس، مفيش كود صريح في القاعدة
+            -- ملازم: النص والأقسام والأسئلة بتتخزن عشان المراجعة والمكتبة بعدين
+            CREATE TABLE IF NOT EXISTS lesson_packs (
+                id         INTEGER PRIMARY KEY AUTOINCREMENT,
+                owner_id   INTEGER NOT NULL,
+                title      TEXT NOT NULL,
+                subject    TEXT,
+                doctor     TEXT,
+                source     TEXT,
+                summary    TEXT,
+                sections   TEXT,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_lesson_owner ON lesson_packs(owner_id, created_at);
+
             -- كاشير بسيط: منتجات، وكل بيعة تتسجل بجنيه صحيح (قروش)
             CREATE TABLE IF NOT EXISTS pos_items (
                 id         INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -8057,6 +8072,15 @@ async def _pdf_tool(update: Update, context: ContextTypes.DEFAULT_TYPE, data: by
     src = workdir / "in.pdf"
     src.write_bytes(data)
     try:
+        if any(h in low for h in STUDY_HINTS):
+            text, pages = await asyncio.to_thread(pdf_tools.extract_text, src)
+            if len((text or "").strip()) < 200:
+                await _send(message, "الملف ده صور ممسوحة مفيهوش نص أقدر أقراه. "
+                                     "ابعت صفحاته صور (صورة لكل صفحة) واكتب «ملزمة» وأنا أذاكرها.")
+                return True
+            handled = await _lesson_pack(update, context, text, title=name or "", source=name or "")
+            if handled:
+                return True
         if any(h in low for h in PDF_SEARCH_HINTS):
             term = re.sub(r".*?(?:عن|كلمة)\s+", "", caption).strip() or ""
             hits = await asyncio.to_thread(pdf_tools.search, src, term)
@@ -13209,6 +13233,140 @@ def pos_today_report(owner_id: int, day: str) -> str:
     return "\n".join(lines)
 
 
+# ======================================================================
+# ملزمة: ملف أو صور → ملخص، أهم النقاط، وأسئلة لكل قسم
+# ======================================================================
+
+LESSON_HINTS = ("ملزمة", "ملزمه", "ملازم", "مذاكرة", "ذاكرلي", "study")
+LESSON_MAX_SECTIONS = 6
+LESSON_SECTION_CHARS = 1800
+LESSON_SUMMARY_CHARS = 6000
+
+LESSON_SUMMARY_SYSTEM = """انت بتلخّص ملازم دراسية مصرية لطالب.
+اكتب ملخص قصير بعربي بسيط مفهوم (مش فصحى ثقيلة): أهم ٥-٧ سطور بس.
+من غير مقدمات ولا «الملخص:» ولا كلام عن نفسك. من غير أي معلومات من برّه النص."""
+
+LESSON_SECTION_SYSTEM = """انت بتذاكر لطالب مصري من ملزمة.
+من النص اللي هيوصلك اطلع بالترتيب:
+أهم النقاط: ٣-٥ نقط، كل نقطة سطر واحد قصير.
+أسئلة: سؤالين متوقعين في الامتحان من النص ده بالظبط، وتحت كل سؤال إجابة قصيرة في سطر.
+ممنوع أي معلومة من برّه النص، وممنوع شرح زيادة."""
+
+
+def lesson_split(text: str, max_sections: int = LESSON_MAX_SECTIONS,
+                target: int = LESSON_SECTION_CHARS) -> list[str]:
+    """يقسّم نص الملزمة لأقسام متقاربة الحجم من غير ما يقطع جملة."""
+    clean = re.sub(r"[ \t]+", " ", (text or "")).strip()
+    if not clean:
+        return []
+    blocks = [b.strip() for b in re.split(r"\n{2,}", clean) if b.strip()]
+    sections: list[str] = []
+    current = ""
+    for block in blocks:
+        if current and len(current) + len(block) > target:
+            sections.append(current.strip())
+            current = block
+            continue
+        current = (current + "\n" + block).strip() if current else block
+    if current.strip():
+        sections.append(current.strip())
+    if len(sections) > max_sections:
+        merged = []
+        per = max(1, len(sections) // max_sections + 1)
+        for i in range(0, len(sections), per):
+            merged.append("\n".join(sections[i:i + per]))
+        sections = merged[:max_sections]
+    return sections
+
+
+def lesson_save(owner_id: int, title: str, summary: str, sections: list[str],
+               subject: str = "", doctor: str = "", source: str = "") -> int:
+    with _lock:
+        cur = _db().execute(
+            "INSERT INTO lesson_packs(owner_id, title, subject, doctor, source, summary,"
+            " sections, created_at) VALUES(?,?,?,?,?,?,?,?)",
+            (int(owner_id), title[:120], subject[:60], doctor[:60], source[:120],
+             summary[:4000], json.dumps(sections, ensure_ascii=False)[:60000], now_iso()))
+        _db().commit()
+        return int(cur.lastrowid)
+
+
+def lesson_packs(owner_id: int, limit: int = 10) -> list[dict]:
+    with _lock:
+        rows = _db().execute("SELECT id, title, subject, doctor, created_at FROM lesson_packs"
+                             " WHERE owner_id = ? ORDER BY id DESC LIMIT ?",
+                             (int(owner_id), int(limit))).fetchall()
+    return [dict(r) for r in rows]
+
+
+def _study_trim(text: str, limit: int = 3500) -> str:
+    body = (text or "").strip()
+    return body if len(body) <= limit else body[:limit].rstrip() + "…"
+
+
+async def _lesson_pack(update: Update, context: ContextTypes.DEFAULT_TYPE, text: str,
+                      title: str = "", source: str = "") -> bool:
+    """يطلع ملخص + أهم النقاط + أسئلة لكل قسم. True يعني اترد على المستخدم."""
+    settings = _settings(context)
+    message = update.effective_message
+    user = update.effective_user
+    sections = lesson_split(text)
+    if not sections:
+        return False
+    await _send(message, f"قريت {_ar_num(len(text))} حرف، هقسّمها "
+                         f"{_ar_num(len(sections))} قسم وأطلعلك ملخص وأسئلة.")
+    summary = ""
+    try:
+        head = text[:LESSON_SUMMARY_CHARS]
+        reply = await chat(settings, LESSON_SUMMARY_SYSTEM, [], f"نص الملزمة:\n{head}",
+                           max_tokens=400, profile="smart")
+        summary = _strip_prompt_echo(_plain(reply.text), LESSON_SUMMARY_SYSTEM)[0]
+    except Exception as exc:  # noqa: BLE001
+        log.warning("SANAD_STUDY summary_failed %s", type(exc).__name__)
+    if summary:
+        await _send(message, "الملخص:\n" + _study_trim(summary, 2500))
+
+    made = 0
+    for index, section in enumerate(sections, 1):
+        try:
+            reply = await chat(settings, LESSON_SECTION_SYSTEM, [],
+                               f"القسم {index} من الملزمة:\n{section}",
+                               max_tokens=700, profile="smart")
+            part = _strip_prompt_echo(_plain(reply.text), LESSON_SECTION_SYSTEM)[0]
+        except Exception as exc:  # noqa: BLE001
+            log.warning("SANAD_STUDY section_failed n=%s err=%s", index, type(exc).__name__)
+            continue
+        if not part:
+            continue
+        await _send(message, f"القسم {_ar_num(index)}:\n" + _study_trim(part))
+        made += 1
+    if not summary and not made:
+        await _send(message, "مقدرتش أطلع الملخص دلوقتي. جرّب تبعتها تاني بعد شوية.")
+        return True
+    pack_id = lesson_save(user.id, title or (source or "ملزمة"), summary, sections, source=source)
+    await _send(message, f"حفظت الملزمة (#{pack_id}) عشان ترجع لها في المراجعة. "
+                         "اكتب /lesson تشوف اللي عندك.")
+    log.info("SANAD_STUDY pack=%s sections=%s made=%s chars=%s",
+             pack_id, len(sections), made, len(text))
+    return True
+
+
+async def cmd_lesson(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """«/ملازم» — قايمة الملازم المحفوظة."""
+    message = update.effective_message
+    user = update.effective_user
+    rows = lesson_packs(user.id)
+    if not rows:
+        await _send(message, "مفيش ملازم محفوظة. ابعت ملف PDF واكتب في التعليق «ملزمة» "
+                             "وأنا ألخصه وأطلعلك أسئلة.")
+        return
+    lines = ["ملازمك:"]
+    for row in rows:
+        extra = " — ".join(x for x in (row.get("subject"), row.get("doctor")) if x)
+        lines.append(f"#{row['id']} {row['title']}" + (f" ({extra})" if extra else ""))
+    await _send(message, "\n".join(lines)[:3800])
+
+
 async def cmd_pos(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """كاشير بسيط: منتجات ومبيعات وتقرير يوم."""
     message = update.effective_message
@@ -13717,6 +13875,7 @@ def register(app: Application) -> None:
     app.add_handler(CommandHandler("devdone", cmd_devdone))
     app.add_handler(CommandHandler("devreject", cmd_devreject))
     app.add_handler(CommandHandler("video", cmd_video))
+    app.add_handler(CommandHandler("lesson", cmd_lesson))
     app.add_handler(CommandHandler("pos", cmd_pos))
     app.add_handler(CommandHandler("exam", cmd_exam))
     app.add_handler(CommandHandler("say", cmd_say))
