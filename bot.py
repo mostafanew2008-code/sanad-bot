@@ -2445,6 +2445,52 @@ _DANGLING = ("و", "أو", "في", "على", "من", "إلى", "الى", "إن",
              "قول", "يعني", "زي", "مع", "عن", "ده", "دي")
 
 
+# جمل من تعليمات النظام لو ظهرت في الرد يبقى الموديل سرّب البرومبت بدل ما يرد
+_PROMPT_MARKERS = ("إلا لو المستخدم زعلان", "قواعد صارمة للرد", "ممنوع قوايم",
+                   "ممنوع 🤔", "اللي بتكلمه باسمه", "أسلوب الرد المفضّل")
+
+
+def _prompt_echo(body: str, system: str) -> bool:
+    """هل الرد فيه جملة من تعليمات النظام؟ (حرفيًا أو من العلامات المعروفة)"""
+    text = (body or "").strip()
+    if not text:
+        return False
+    if any(marker in text for marker in _PROMPT_MARKERS):
+        return True
+    if not system:
+        return False
+    flat = re.sub(r"\s+", " ", system)
+    for sentence in re.split(r"(?<=[.!؟?])\s+|\n", text):
+        probe = re.sub(r"\s+", " ", sentence).strip(" .،:\"'«»()\"")
+        if len(probe) >= 18 and probe in flat:
+            return True
+    return False
+
+
+def _strip_prompt_echo(body: str, system: str) -> tuple[str, bool]:
+    """يشيل جمل التعليمات من الرد ويسيب كلامه هو."""
+    if not body:
+        return body, False
+    hit = False
+    flat = re.sub(r"\s+", " ", system or "")
+    kept_lines: list[str] = []
+    for line in body.split("\n"):
+        if any(marker in line for marker in _PROMPT_MARKERS):
+            hit = True
+            continue
+        keep = []
+        for sentence in re.split(r"(?<=[.!؟?])\s+", line):
+            probe = re.sub(r"\s+", " ", sentence).strip(" .،:\"'«»()\"")
+            if flat and len(probe) >= 18 and probe in flat:
+                hit = True
+                continue
+            keep.append(sentence)
+        joined = " ".join(keep).strip()
+        if joined:
+            kept_lines.append(joined)
+    return "\n".join(kept_lines).strip(), hit
+
+
 def _latin_heavy(text: str) -> bool:
     letters = [ch for ch in text if ch.isalpha()]
     if not letters:
@@ -4678,6 +4724,27 @@ async def _answer(update: Update, context: ContextTypes.DEFAULT_TYPE, system: st
                 log.info("SANAD_REPLY retry_failed %s", type(exc).__name__)
         if _clean["mostly_latin"] and not latin_ok:
             body = "حقك عليا، مش قادر أرد على ده بالعربي دلوقتي. قولي تاني بطريقة تانية."
+        body, _echoed = _strip_prompt_echo(body, system)
+        if _echoed:
+            # الرد كان فيه كلام من التعليمات: محاولة واحدة تانية بكلامه هو
+            log.warning("SANAD_REPLY prompt_echo u=%s", uid_tag(user.id))
+            try:
+                fixed = await chat(settings, system, convo,
+                                   prompt + "\n\n(ردّك يكون كلام ليه هو، من غير أي جملة"
+                                            " من التعليمات اللي فوق.)",
+                                   attachments=attachments, max_tokens=min(max_tokens, 400),
+                                   deliberate=deliberate, profile=model_profile)
+                fixed_body, fixed_clean = clean_reply(
+                    _plain(fixed.text), getattr(user, "first_name", None), prompt,
+                    latin_ok=latin_ok)
+                fixed_body, fixed_echo = _strip_prompt_echo(fixed_body, system)
+                if fixed_body and not fixed_echo:
+                    body, _clean = fixed_body, fixed_clean
+            except Exception as exc:  # noqa: BLE001
+                log.info("SANAD_REPLY echo_retry_failed %s", type(exc).__name__)
+            if not body or _prompt_echo(body, system):
+                body = "معلش، لخبطت في الرد. قولي تاني وأنا أرد عليك عدل."
+                _clean["removed"] = False
         if ((_clean.get("reason") == "bullets" or (not body and _clean["removed"]))
                 and mode == "chat" and not latin_ok):
             # الموديل رد بقايمة أو نص اتفضّى: محاولة واحدة تانية بجملة واحدة دافئة

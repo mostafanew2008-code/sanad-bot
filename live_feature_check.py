@@ -207,6 +207,9 @@ async def _run(feature: str, sent: str, coro, check, uid: int = UID) -> None:
     if fallback:
         record(feature, sent, got, False, "رد اعتذار/فشل: " + fallback)
         return
+    if _prompt_leak(got, uid):
+        record(feature, sent, got, False, "تسريب من تعليمات النظام")
+        return
     try:
         ok, note = check(upd, got)
     except Exception as exc:  # noqa: BLE001
@@ -221,6 +224,21 @@ _FALLBACK_MARKERS = (
     "حصة خدمة الذكاء", "الرد على الفويس ماطلعش كامل",
     "الخدمة مقدرتش تعالج المحتوى",
 )
+
+
+def _prompt_text(uid: int) -> str:
+    try:
+        return bot.chat_system(user_name="مصطفى", mode=bot.get_persona(uid),
+                               extra=bot.persona_style(uid))
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def _prompt_leak(text: str, uid: int) -> bool:
+    try:
+        return bot._prompt_echo(text, _prompt_text(uid))
+    except Exception:  # noqa: BLE001
+        return False
 
 
 def _fallback(text: str) -> str:
@@ -311,6 +329,7 @@ async def main() -> int:
     async def _exam_flow(upd, ctx):
         import os as _os
         _os.environ.setdefault("SANAD_PUBLIC_URL", "https://example.invalid")
+        # العنوان اللي البوت شايفه فعلًا (على الهوست بيبقى الدومين الحقيقي)
         ctx.args = ["new", "تجربة"]
         await bot.cmd_exam(upd, ctx)           # /exam new
         ctx.args = []
@@ -322,12 +341,17 @@ async def main() -> int:
         upd.effective_message.sent.extend(opened.effective_message.sent)
 
     def _exam_check(upd, got):
-        if "https://example.invalid/e/" not in got:
-            return False, "مفيش لينك"
-        token = got.split("/e/")[-1].split()[0]
+        import re as _re
+        base = bot.exam_public_base()
+        match = _re.search(r"https?://\S*/e/([A-Za-z0-9_\-]{8,})", got)
+        if match is None:
+            return False, "مفيش لينك امتحان في الرد"
+        if base and not match.group(0).startswith(base):
+            return False, f"اللينك مش على عنوان الموقع ({base})"
+        token = match.group(1)
         exam = bot.exam_by_token(token)
         if exam is None:
-            return False, "التوكن مش موجود"
+            return False, "التوكن اللي في اللينك مش متسجل"
         bot.exam_submit(int(exam["id"]), "check", {"q0": "0", "q1": "نص"})
         attempts = bot.exam_attempts(int(exam["id"]))
         return (len(attempts) >= 1, f"{len(attempts)} إجابة")

@@ -9,6 +9,7 @@ import sys
 import tempfile
 import threading
 import urllib.parse
+import asyncio
 import io
 import urllib.parse
 
@@ -112,5 +113,38 @@ assert closed_get.status in (404, 410), closed_get.status
 closed_post = FakeHandler(f"/e/{token}", body=b"q0=1")
 closed_post.do_POST()
 assert closed_post.status in (404, 410), closed_post.status
+
+# ------------------------------------------------------------ 4) عنوان الموقع
+# اللينك بيتبني من SANAD_PUBLIC_URL اللي البوت شايفه، مش من دومين متثبت في الكود
+import live_feature_check as harness  # noqa: E402
+
+os.environ["SANAD_PUBLIC_URL"] = "https://sand.example"
+assert bot.exam_public_base() == "https://sand.example"
+os.environ["SANAD_PUBLIC_URL"] = "sand.example"
+assert bot.exam_public_base() == "https://sand.example"
+os.environ.pop("SANAD_PUBLIC_URL", None)
+os.environ["RENDER_EXTERNAL_URL"] = "https://sand.onrender.com"
+assert bot.exam_public_base() == "https://sand.onrender.com"
+os.environ.pop("RENDER_EXTERNAL_URL", None)
+assert bot.exam_public_base() == ""
+
+
+async def _open_flow() -> str:
+    os.environ["SANAD_PUBLIC_URL"] = "https://real-host.example"
+    # استيراد الهارنس بيعمل init لقاعدة جديدة، فالامتحان بيتعمل بعديه
+    bot.exam_create(OWNER, "امتحان العنوان", bot.exam_parse_questions("سؤال؟ | *أ | ب"))
+    base = bot.exam_public_base()
+    app = harness.App()
+    ctx = harness.Ctx(app)
+    ctx.args = ["open"]
+    upd = harness.Upd(OWNER, "/exam open")
+    await bot.cmd_exam(upd, ctx)
+    return base, " ".join(upd.effective_message.sent)
+
+
+base, reply = asyncio.run(_open_flow())
+assert base == "https://real-host.example", base
+assert f"{base}/e/" in reply, reply
+os.environ.pop("SANAD_PUBLIC_URL", None)
 
 print("PASS: الامتحانات — أسئلة، لينك مؤقت، صفحة عربي، تسليم، وقفل")
