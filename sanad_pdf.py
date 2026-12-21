@@ -43,6 +43,48 @@ def extract_text(path: str | Path) -> tuple[str, int]:
     return "\n\n".join(parts).strip(), len(reader.pages)
 
 
+def can_render() -> bool:
+    """هل عندنا مكتبة تحوّل صفحات الـPDF لصور؟ (للملفات الممسوحة)"""
+    try:
+        import pypdfium2  # noqa: F401
+    except Exception:  # noqa: BLE001
+        return False
+    return True
+
+
+def render_pages(path: str | Path, max_pages: int = 8, dpi: int = 140) -> list[bytes]:
+    """صفحات الـPDF كصور PNG — للـPDF اللي صفحاته صور (مسح ضوئي/تصوير).
+
+    بيرجع [] لو المكتبة مش موجودة أو الملف مش مقروء.
+    """
+    try:
+        import pypdfium2 as pdfium
+    except Exception:  # noqa: BLE001
+        return []
+    scale = max(0.5, min(3.0, dpi / 72))
+    out: list[bytes] = []
+    doc = None
+    try:
+        doc = pdfium.PdfDocument(str(path))
+        for index in range(min(len(doc), max(1, int(max_pages)))):
+            page = doc[index]
+            bitmap = page.render(scale=scale)
+            image = bitmap.to_pil()
+            buf = io.BytesIO()
+            image.convert("RGB").save(buf, "PNG", optimize=True)
+            out.append(buf.getvalue())
+            page.close()
+    except Exception:  # noqa: BLE001
+        return out if out else []
+    finally:
+        try:
+            if doc is not None:
+                doc.close()
+        except Exception:  # noqa: BLE001
+            pass
+    return out
+
+
 def search(path: str | Path, term: str) -> list[tuple[int, str]]:
     """أرقام الصفحات اللي فيها المصطلح + مقتطف من كل واحدة."""
     reader = _reader(path)

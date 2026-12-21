@@ -8072,12 +8072,21 @@ async def _pdf_tool(update: Update, context: ContextTypes.DEFAULT_TYPE, data: by
     src = workdir / "in.pdf"
     src.write_bytes(data)
     try:
-        if any(h in low for h in STUDY_HINTS):
+        if any(h in low for h in LESSON_HINTS):
             text, pages = await asyncio.to_thread(pdf_tools.extract_text, src)
             if len((text or "").strip()) < 200:
-                await _send(message, "الملف ده صور ممسوحة مفيهوش نص أقدر أقراه. "
-                                     "ابعت صفحاته صور (صورة لكل صفحة) واكتب «ملزمة» وأنا أذاكرها.")
-                return True
+                # صفحات مصوّرة: بنحوّلها صور ونقراها بالموديل بدل ما نرفض
+                images = await asyncio.to_thread(pdf_tools.render_pages, src,
+                                                 LESSON_OCR_MAX_PAGES)
+                if images:
+                    await _send(message, f"الملف صفحاته صور، هقراها بنفسي "
+                                         f"({_ar_num(len(images))} صفحة)…")
+                    text = await _lesson_ocr(update, context, images)
+                    log.info("SANAD_LESSON ocr pages=%s chars=%s", len(images), len(text))
+                if len((text or "").strip()) < 200:
+                    await _send(message, "مقدرتش أطلع نص من صفحات الملف ده. "
+                                         "لو الصفحات مش واضحة ابعت صور أوضح، أو صفحة صفحة.")
+                    return True
             handled = await _lesson_pack(update, context, text, title=name or "", source=name or "")
             if handled:
                 return True
@@ -13241,6 +13250,7 @@ LESSON_HINTS = ("ملزمة", "ملزمه", "ملازم", "مذاكرة", "ذا�
 LESSON_MAX_SECTIONS = 6
 LESSON_SECTION_CHARS = 1800
 LESSON_SUMMARY_CHARS = 6000
+LESSON_OCR_MAX_PAGES = 8
 
 LESSON_SUMMARY_SYSTEM = """انت بتلخّص ملازم دراسية مصرية لطالب.
 اكتب ملخص قصير بعربي بسيط مفهوم (مش فصحى ثقيلة): أهم ٥-٧ سطور بس.
@@ -13302,6 +13312,30 @@ def lesson_packs(owner_id: int, limit: int = 10) -> list[dict]:
 def _study_trim(text: str, limit: int = 3500) -> str:
     body = (text or "").strip()
     return body if len(body) <= limit else body[:limit].rstrip() + "…"
+
+
+async def _lesson_ocr(update: Update, context: ContextTypes.DEFAULT_TYPE,
+                      images: list[bytes]) -> str:
+    """يقرا صفحات مصوّرة (PDF ممسوح) بالصور — ٣ صفحات في نفس الوقت."""
+    settings = _settings(context)
+    gate = asyncio.Semaphore(3)
+    out: list[str] = [""] * len(images)
+
+    async def one(index: int, data: bytes) -> None:
+        async with gate:
+            try:
+                reply = await chat(
+                    settings, OCR_SYSTEM, [],
+                    f"استخرج كل النص اللي في الصفحة {index} زي ما هو، من غير شرح.",
+                    attachments=[Attachment("image/png", data)], max_tokens=1600,
+                    profile="smart")
+                out[index - 1] = _strip_prompt_echo(_plain(reply.text), OCR_SYSTEM)[0]
+            except Exception as exc:  # noqa: BLE001
+                log.warning("SANAD_LESSON ocr_failed n=%s err=%s", index, type(exc).__name__)
+
+    await asyncio.gather(*[one(i, data) for i, data in enumerate(images, 1)])
+    parts = [f"(صفحة {i})\n{chunk}".strip() for i, chunk in enumerate(out, 1) if chunk.strip()]
+    return "\n\n".join(parts)
 
 
 async def _lesson_pack(update: Update, context: ContextTypes.DEFAULT_TYPE, text: str,

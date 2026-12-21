@@ -369,6 +369,25 @@ async def main() -> int:
 
     await _run("كاشير", "/pos today", _pos_flow, _has("مبيعات", "شاي"), uid=OWNER)
 
+    # ---------- PDF صفحاته صور (مسح ضوئي) ----------
+    async def _scan_flow(upd, ctx):
+        import io as _io
+        import tempfile as _tmp
+        from PIL import Image as _Image
+        pages = [_Image.new("RGB", (900, 1200), "white") for _ in range(2)]
+        buf = _io.BytesIO()
+        pages[0].save(buf, "PDF", save_all=True, append_images=pages[1:], resolution=150)
+        path = os.path.join(_tmp.mkdtemp(), "scan.pdf")
+        open(path, "wb").write(buf.getvalue())
+        shots = bot.pdf_tools.render_pages(path, max_pages=4)
+        png = bool(shots and shots[0][:4] == b"\x89PNG")
+        upd.effective_message.sent.append(f"صفحات: {len(shots)} أول صورة PNG={png}")
+
+    def _scan_check(upd, got):
+        return ("صفحات: 2" in got and "PNG=True" in got, "" if "PNG=True" in got else "التحويل فشل")
+
+    await _run("PDF ممسوح", "ملف ملزمة صفحاته صور", _scan_flow, _scan_check, uid=OWNER)
+
     # ---------- ملزمة: تلخيص وأسئلة ----------
     study_text = ("الحرارة شكل من أشكال الطاقة، وبتنتقل من الجسم الأسخن للأبرد لحد ما يتساوى "
                   "الاتنين. الضغط هو القوة المؤثرة على وحدة المساحة. ") * 6
