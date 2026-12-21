@@ -127,16 +127,16 @@ assert not third.effective_message.sent, "الإشعار مرة واحدة في 
 print("PASS: الخنق بقى بيتكلم مرة واحدة، مش بيسكت")
 
 # ---------------------------------------------------------------- 2) منظّف الرد
-body, removed = bot.clean_reply("تمام يا صاصا:\n[رابط الدعوة هنا]\nابعتلي اللي محتاجه", "مصطفى")
-assert removed and "[رابط الدعوة هنا]" not in body, body
+body, info = bot.clean_reply("تمام يا صاصا:\n[رابط الدعوة هنا]\nابعتلي اللي محتاجه", "مصطفى")
+assert info["removed"] and "[رابط الدعوة هنا]" not in body, body
 assert "يا مصطفى" in body and "صاصا" not in body, body
 assert "ابعتلي اللي محتاجه" in body
-body2, removed2 = bot.clean_reply("خد اللينك: <link>", "مصطفى")
-assert removed2 and "<link>" not in body2
-body3, removed3 = bot.clean_reply("اهلاً يا مصطفى، تحت أمرك", "مصطفى")
-assert not removed3 and "يا مصطفى" in body3
-empty, removed4 = bot.clean_reply("[رابط الدعوة هنا]", "مصطفى")
-assert removed4 and empty == ""
+body2, info2 = bot.clean_reply("خد اللينك: <link>", "مصطفى")
+assert info2["removed"] and "<link>" not in body2
+body3, info3 = bot.clean_reply("اهلاً يا مصطفى، تحت أمرك", "مصطفى")
+assert not info3["removed"] and "يا مصطفى" in body3
+empty, info4 = bot.clean_reply("[رابط الدعوة هنا]", "مصطفى")
+assert info4["removed"] and empty == ""
 print("PASS: البلاسهولدر بيتشال والاسم الغلط بيتصلّح")
 
 # ---------------------------------------------------------------- 3) الرد الفاضي ما يتبعتش فاضي
@@ -242,5 +242,33 @@ assert bot._casual_chat("روح نام يا سند") and not bot._casual_chat("�
 rules = bot.chat_system(user_name="مصطفى")
 assert "بيهزر أو بيداعبك" in rules and "ممنوع جملة جاهزة" in rules, "قاعدة الهزار ناقصة"
 print("PASS: الهزار بيروح لموديل أقوى وله قاعدة صريحة، والمهام القصيرة زي ما هي")
+
+# ---------------------------------------------------------------- 11) تسريب إنجليزي (من الشات الحقيقي)
+body5, info5 = bot.clean_reply('Let\'s adapt it slightly or use the exact spirit: ""', "مصطفى", "بحبك")
+assert info5["removed"] and not any(c.isascii() and c.isalpha() for c in body5), (body5, info5)
+
+body6, info6 = bot.clean_reply("معليش يا Mostafa, حقك عليا, قول", "مصطفى", "اي يعم المعامله النشفه دي")
+assert "Mostafa" not in body6 and "مصطفى" in body6, body6
+assert not body6.rstrip().endswith("قول"), ("كلمة معلّقة", body6)
+
+body7, info7 = bot.clean_reply("أهلاً 🤍 خد الملف 📄 وخلاص 🚀", "مصطفى", "ابعتلي الملف")
+assert "🤍" in body7 and "📄" in body7 and "🚀" not in body7, body7
+
+body8, info8 = bot.clean_reply("تمام يا مصطفى، هعملك كده حالاً.", "مصطفى", "ابعتلي الملف")
+assert body8.startswith("تمام يا مصطفى") and not info8["removed"], (body8, info8)
+print("PASS: التسريب الإنجليزي والاسم اللاتيني والإيموجي الغريب بيتنضفوا، والعربي السليم ما بيتلمسش")
+
+# الرد اللي كله إنجليزي على سؤال عربي: محاولة تانية، وبعدين رد عربي واضح
+async def _latin_chat(settings, system, history, user_text, **kw):
+    return SimpleNamespace(text="Let's adapt it slightly or use the exact spirit: \"\"")
+
+bot.chat = _latin_chat
+upd = Upd(USER, "بحبك")
+asyncio.run(bot._answer(upd, ctx, bot.chat_system(user_name="مصطفى"), "بحبك"))
+last = upd.effective_message.sent[-1]
+assert not any(c.isascii() and c.isalpha() for c in last), ("رد إنجليزي اتسرب", last)
+assert "حقك عليا" in last or "مش هبعتلك" in last, last
+bot.chat = real_chat
+print("PASS: رد إنجليزي على سؤال عربي ما بيوصلش للمستخدم")
 
 print("PASS: السكوت وجودة الرد اتصلحوا")

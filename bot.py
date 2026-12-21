@@ -2375,16 +2375,81 @@ _PLACEHOLDER_RE = re.compile(
     r"|\b(?:INSERT|YOUR_LINK|XXX+)\b", re.IGNORECASE)
 
 
-def clean_reply(body: str, user_name: str | None = None) -> tuple[str, bool]:
-    """يشيل أي بلاسهولدر من الرد، ويصلّح النداء باسم غلط. بيرجع (النص، اتشال حاجة؟)."""
+# أسماء لاتينية شائعة → عربي، عشان الرد العربي ما يبقاش فيه اسم بحروف إنجليزية
+_LATIN_NAMES = {
+    "mostafa": "مصطفى", "mustafa": "مصطفى", "mohamed": "محمد", "mohammed": "محمد",
+    "muhammad": "محمد", "ahmed": "أحمد", "ahmad": "أحمد", "ali": "علي", "omar": "عمر",
+    "hassan": "حسن", "hussein": "حسين", "khaled": "خالد", "youssef": "يوسف",
+    "yousef": "يوسف", "yusuf": "يوسف", "ibrahim": "إبراهيم", "mahmoud": "محمود",
+    "sara": "سارة", "sarah": "سارة", "mariam": "مريم", "maryam": "مريم", "nour": "نور",
+    "salma": "سلمى", "mona": "منى", "amr": "عمرو", "tarek": "طارق", "karim": "كريم",
+    "hala": "هالة", "yara": "يارا", "nada": "ندى", "menna": "منة",
+}
+
+_EMOJI_OK = set("🤍🙏✅📄⏰😅🎉")
+_EMOJI_RE = re.compile("[" + "".join(
+    [chr(cp) for cp in range(0x1F300, 0x1FAFF)] + ["\u2600-\u27BF", "\u2B00-\u2BFF",
+                                                   "\uFE0F", "\u200D"]) + "]")
+_LATIN_WORD_RE = re.compile(r"[A-Za-z][A-Za-z'’\-]*")
+_ARABIC_RE = re.compile(r"[\u0600-\u06ff]")
+_DANGLING = ("و", "أو", "في", "على", "من", "إلى", "الى", "إن", "ان", "لو", "بس", "كمان",
+             "قول", "يعني", "زي", "مع", "عن", "ده", "دي")
+
+
+def _latin_heavy(text: str) -> bool:
+    letters = [ch for ch in text if ch.isalpha()]
+    if not letters:
+        return False
+    latin = sum(1 for ch in letters if ch.isascii())
+    return latin / len(letters) >= 0.5
+
+
+def clean_reply(body: str, user_name: str | None = None,
+                source_text: str = "") -> tuple[str, dict]:
+    """ينضّف الرد: بلاسهولدر، إنجليزي مسرّب، اسم لاتيني، إيموجي غريب، وكلمة معلّقة.
+
+    بيرجع (النص، {"removed": bool, "mostly_latin": bool}).
+    """
     removed = False
-    kept: list[str] = []
+    user_arabic = bool(_ARABIC_RE.search(source_text or ""))
+    out_lines: list[str] = []
     for line in (body or "").split("\n"):
         if _PLACEHOLDER_RE.search(line):
             removed = True
             continue
-        kept.append(line)
-    out = "\n".join(kept).strip()
+        if user_arabic and _LATIN_WORD_RE.search(line):
+            sentences = re.split(r"(?<=[.!?؟])\s+", line)
+            kept = []
+            for sentence in sentences:
+                latin_words = _LATIN_WORD_RE.findall(sentence)
+                if len(latin_words) >= 3 and not _ARABIC_RE.search(sentence):
+                    removed = True
+                    continue
+                kept.append(sentence)
+            line = " ".join(kept)
+            if not line.strip():
+                removed = True
+                continue
+        out_lines.append(line)
+    out = "\n".join(out_lines).strip()
+
+    # أسماء لاتينية → عربي (اسم المستخدم نفسه الأول)
+    def _name_sub(match: re.Match) -> str:
+        token = match.group(0)
+        low = token.casefold()
+        if user_name and _ARABIC_RE.search(user_name) and low in _LATIN_NAMES and \
+                _LATIN_NAMES[low] == user_name:
+            return user_name
+        return _LATIN_NAMES.get(low, token)
+
+    out = _LATIN_WORD_RE.sub(_name_sub, out)
+
+    # إيموجي برة القايمة المسموحة
+    def _emoji_sub(match: re.Match) -> str:
+        return match.group(0) if match.group(0) in _EMOJI_OK else ""
+
+    out = _EMOJI_RE.sub(_emoji_sub, out)
+
     if user_name:
         want = _flat(user_name)
 
@@ -2393,7 +2458,19 @@ def clean_reply(body: str, user_name: str | None = None) -> tuple[str, bool]:
             return match.group(0) if _flat(name) == want else f"يا {user_name}"
 
         out = re.sub(r"(?<!\w)يا\s+([^\s،,.!؟?]+)", _fix, out)
-    return out, removed
+
+    # كلمة معلّقة في الآخر: «... حقك عليا, قول»
+    for _ in range(3):
+        out = out.strip().strip('"\'«»,:;').strip()
+        parts = out.split()
+        if len(parts) > 1 and parts[-1].strip(",.!؟?،") in _DANGLING:
+            out = " ".join(parts[:-1])
+            removed = True
+            continue
+        break
+    out = re.sub(r"\s{2,}", " ", out).strip()
+
+    return out, {"removed": removed, "mostly_latin": _latin_heavy(out)}
 
 
 # الهزار والكلام الغريب بس هو اللي بيروح للموديل الأقوى.
@@ -4499,10 +4576,28 @@ async def _answer(update: Update, context: ContextTypes.DEFAULT_TYPE, system: st
 
     try:
         body = _voice_text(reply.text, want_transcript=_wants_transcript(prompt)) if mode == "voice" else _plain(reply.text)
-        body, _ph_removed = clean_reply(body, getattr(user, "first_name", None))
-        if _ph_removed:
-            log.warning("SANAD_REPLY placeholder_removed u=%s", uid_tag(user.id))
-        if not body or (_ph_removed and len(body) < 15):
+        body, _clean = clean_reply(body, getattr(user, "first_name", None), prompt)
+        if _clean["removed"]:
+            log.warning("SANAD_REPLY cleaned u=%s", uid_tag(user.id))
+        if _clean["mostly_latin"] and mode == "chat":
+            # الرد طلع إنجليزي واللي بيكلمه كتب عربي: محاولة واحدة تانية بالعربي
+            log.warning("SANAD_REPLY latin_leak u=%s", uid_tag(user.id))
+            try:
+                retry = await chat(settings, system, convo,
+                                   prompt + "\n\n(اكتب الرد بالعربي المصري بس،"
+                                            " من غير أي كلمة أو جملة إنجليزية.)",
+                                   attachments=attachments, max_tokens=max_tokens,
+                                   deliberate=deliberate, profile=model_profile)
+                retry_body = _plain(retry.text)
+                retry_body, _retry_clean = clean_reply(
+                    retry_body, getattr(user, "first_name", None), prompt)
+                if retry_body and not _retry_clean["mostly_latin"]:
+                    body, _clean = retry_body, _retry_clean
+            except Exception as exc:  # noqa: BLE001
+                log.info("SANAD_REPLY retry_failed %s", type(exc).__name__)
+        if _clean["mostly_latin"]:
+            body = "حقك عليا، مش قادر أرد على ده بالعربي دلوقتي. قولي تاني بطريقة تانية."
+        if not body or (_clean["removed"] and len(body) < 15):
             body = ("مش هبعتلك نص فيه مكان فاضي أو رابط مش موجود. "
                     "قولي اللي محتاجه بالظبط وأنا أعمله.")
     except (ValueError, LLMError, TypeError, AttributeError):
@@ -5438,6 +5533,22 @@ def _dl_new_ticket(url: str) -> str:
     return token
 
 
+def _dl_peek(token: str) -> dict | None:
+    """يتأكد إن التذكرة لسه صالحة من غير ما يستهلكها.
+
+    منيو الجودة بيتبني على نفس التذكرة، فلو استهلكناها في خطوة «فيديو»
+    كل زرار جودة بيبقى ميت من أول لحظة — ده بالظبط اللي حصل في الشات.
+    """
+    with _dl_lock:
+        row = _dl_tickets.get(token)
+        if not row:
+            return None
+        if row["used"] or time.time() - row["ts"] > DL_TICKET_TTL:
+            _dl_tickets.pop(token, None)
+            return None
+        return dict(row)
+
+
 def _dl_take(token: str) -> dict | None:
     """ياخد التذكرة مرة واحدة بس. منتهية أو مستعملة → None."""
     with _dl_lock:
@@ -5479,13 +5590,22 @@ def _dl_quality_buttons(token: str) -> InlineKeyboardMarkup:
     ])
 
 
+DL_LOGIN_WALLED = ("instagram.com", "instagr.am")
+
+
 async def _dl_menu(message, url: str) -> None:
     """سطر قصير + أزرار. مفيش تنزيل قبل ما يختار. وبيتبع تحويل /share/ الأول."""
     final = await _dl_resolve(_dl_clean(url))
-    token = _dl_new_ticket(final)
     host = _dl_host(final)
+    if any(host == h or host.endswith("." + h) for h in DL_LOGIN_WALLED):
+        # إنستجرام بيرفض التنزيل من غير حساب — مفيش أزرار من الأول
+        await _send(message, "إنستجرام مش بيدّي تنزيل من غير حساب، فمش هقدر أنزّل اللينك ده. "
+                             "نزّله من التطبيق، أو ابعتلي لينك تاني.")
+        log.info("SANAD_DL skipped reason=login_walled host=%s", host)
+        return
+    token = _dl_new_ticket(final)
     kind = "ريل" if "/reel/" in final else ("بوست" if "/p/" in final else "فيديو")
-    await _send(message, "اللينك من %s (%s). عايز إيه؟" % (host or "الموقع", kind),
+    await _send(message, "اللينك من %s (%s). عايز إيه؟\n(الأزرار شغالة ١٠ دقايق بس)" % (host or "الموقع", kind),
                 reply_markup=_dl_buttons(token, _dl_has_images(final)),
                 disable_web_page_preview=True)
 
@@ -5768,9 +5888,9 @@ async def on_dl_choice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
             pass
         return
     if action == "dlv":
-        row = _dl_take(token)
+        row = _dl_peek(token)
         if row is None:
-            await query.answer("الأزرار دي انتهت. ابعت اللينك تاني.", show_alert=False)
+            await query.answer("الأزرار دي انتهت بعد ١٠ دقايق. ابعت اللينك تاني وأنا أعملك أزرار جديدة.", show_alert=True)
             return
         await query.answer()
         try:
@@ -5781,7 +5901,7 @@ async def on_dl_choice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     if action == "dlq":
         row = _dl_take(token)
         if row is None:
-            await query.answer("الأزرار دي انتهت. ابعت اللينك تاني.", show_alert=False)
+            await query.answer("الأزرار دي انتهت بعد ١٠ دقايق. ابعت اللينك تاني وأنا أعملك أزرار جديدة.", show_alert=True)
             return
         await query.answer()
         height = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else 0
@@ -5794,7 +5914,7 @@ async def on_dl_choice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     if action == "dla":
         row = _dl_take(token)
         if row is None:
-            await query.answer("الأزرار دي انتهت. ابعت اللينك تاني.", show_alert=False)
+            await query.answer("الأزرار دي انتهت بعد ١٠ دقايق. ابعت اللينك تاني وأنا أعملك أزرار جديدة.", show_alert=True)
             return
         await query.answer()
         try:
@@ -5806,7 +5926,7 @@ async def on_dl_choice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     if action == "dli":
         row = _dl_take(token)
         if row is None:
-            await query.answer("الأزرار دي انتهت. ابعت اللينك تاني.", show_alert=False)
+            await query.answer("الأزرار دي انتهت بعد ١٠ دقايق. ابعت اللينك تاني وأنا أعملك أزرار جديدة.", show_alert=True)
             return
         await query.answer()
         try:
