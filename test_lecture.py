@@ -86,6 +86,15 @@ async def main() -> None:
     await bot._lecture_flow(upd3, ctx, voice, data, "audio/mpeg")
     out3 = " ".join(upd3.effective_message.sent)
     assert "مطلعش كلام مفهوم" in out3, out3[:200]
+    # باقي محاضرة: بيتكمّل على اللي قبلها في نفس الملزمة
+    import time as _time
+    bot._LECTURE_PENDING[harness.OWNER] = ("(الجزء 1)\nالدكتور شرح الحرارة.", _time.time())
+    bot.chat = fake_chat
+    upd4 = harness.Upd(harness.OWNER, "محاضرة")
+    await bot._lecture_flow(upd4, ctx, voice, data, "audio/mpeg")
+    docs4 = getattr(upd4.effective_message, "docs", [])
+    assert docs4 and "الدكتور شرح الحرارة" in docs4[0][1].decode("utf-8"), "الباقي مااتكمّلش"
+    assert harness.OWNER not in bot._LECTURE_PENDING, "البند المعلّق ماتنضفش"
     print("PASS: المحاضرة بتتقسم وتتفّرغ وتطلع ملخص وأسئلة")
 
 

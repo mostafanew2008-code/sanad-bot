@@ -9501,6 +9501,9 @@ def _photo_payload(data: bytes) -> bytes:
 LECTURE_HINTS = ("محاضرة", "محاضره", "المحاضرة", "lecture")
 LECTURE_CHUNK_SECONDS = 480        # ٨ دقايق للجزء
 LECTURE_MAX_CHUNKS = 3             # ٢٤ دقيقة في النسخة الأولى
+LECTURE_PENDING_TTL = 7200      # ساعتين: لو بعت باقي المحاضرة، بنكمّل على نفس الملزمة
+_LECTURE_PENDING: dict[int, tuple[str, float]] = {}
+
 LECTURE_ASR_SYSTEM = """انت بتفرّغ تسجيلات محاضرات.
 اكتب الكلام اللي في التسجيل زي ما هو، بنفس اللغة واللهجة، من غير شرح ولا تلخيص ولا تعليق.
 لو فيه كلام مش مفهوم اكتب [مش واضح]. لو مفيش كلام خالص اكتب: (مفيش كلام)."""
@@ -9575,20 +9578,29 @@ async def _lecture_flow(update: Update, context: ContextTypes.DEFAULT_TYPE,
         covered = min(int(duration) or LECTURE_CHUNK_SECONDS * len(parts),
                       LECTURE_CHUNK_SECONDS * len(parts))
         note = ""
-        if duration and duration > LECTURE_CHUNK_SECONDS * len(parts) + 5:
+        truncated = bool(duration and duration > LECTURE_CHUNK_SECONDS * len(parts) + 5)
+        if truncated:
             note = (f"\n(فرّغت أول {_ar_num(round(covered / 60))} دقيقة من أصل "
-                    f"{_ar_num(round(duration / 60))} — ابعت الباقي في تسجيل تاني.)")
+                    f"{_ar_num(round(duration / 60))} — ابعت الباقي وأنا هكمّل على نفس المحاضرة.)")
+            _LECTURE_PENDING[user.id] = (transcript, time.time())
         await _send(message, f"بسمع المحاضرة ({_ar_num(len(parts))} جزء)…")
         transcript = await _lecture_transcribe(update, context, parts)
         if len(transcript.strip()) < 50:
             await _send(message, "التسجيل مطلعش كلام مفهوم. جرّب تسجيل أوضح أو أقرب للسبورة.")
             return
+        # لو ده باقي محاضرة بعتها قبل كده، بنكمّل عليها
+        prior = _LECTURE_PENDING.pop(user.id, None)
+        if prior and time.time() - prior[1] < LECTURE_PENDING_TTL:
+            transcript = prior[0] + "\n\n" + transcript
+            note_join = "\n(كمّلت على المحاضرة اللي قبلها.)"
+        else:
+            note_join = ""
         out = Path(workdir) / "transcript.txt"
         out.write_text(transcript, encoding="utf-8")
         with open(out, "rb") as fh:
             try:
                 await message.reply_document(document=fh, filename="تفريغ-المحاضرة.txt",
-                                             caption="التفريغ الكامل." + note)
+                                             caption="التفريغ الكامل." + note + note_join)
             except TelegramError as exc:
                 log.warning("SANAD_LECTURE transcript_send_failed %s", type(exc).__name__)
         await _lesson_pack(update, context, transcript, title="محاضرة",
