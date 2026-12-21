@@ -5757,6 +5757,23 @@ def _dl_audio(text: str) -> bool:
     return any(h in low for h in DL_AUDIO_HINTS)
 
 
+DL_FILE_WORDS = ("نزّل", "نزله", "نزلها", "نزلي", "حمّل", "حمله", "حملي", "تحميل",
+                 "تنزيل", "نزل", "أنزل", "انزل", "حمل", "download")
+DL_MEDIA_WORDS = ("فيديو", "فديو", "اغن", "أغن", "صوت", "ريل", "mp3", "mp4", "audio", "video")
+
+
+def _dl_wants_file(text: str) -> bool:
+    """طلب تنزيل ملف صريح، مش سؤال عن الأغنية.
+
+    «نزّل الصوت من اللينك ده» لازم يروح لمسار التنزيل، و«إيه اسم الأغنية دي»
+    لازم يفضل كارت أغنية.
+    """
+    low = (text or "").lower()
+    if _dl_audio(text) or _dl_quality(text) is not None:
+        return True
+    return any(word in low for word in DL_FILE_WORDS)
+
+
 VIDEO_FAIL_LINES = {
     "botcheck": ("يوتيوب/المنصة بتشوف سيرفر البوت كبوت وبتطلب تسجيل دخول، فالتنزيل من هنا مقفول. "
                  "نزّل الفيديو من تطبيق المنصة على تليفونك."),
@@ -5768,6 +5785,8 @@ VIDEO_FAIL_LINES = {
 }
 
 DL_TICKET_TTL = 600          # الأزرار تنتهي بعد ١٠ دقايق
+AUDIO_MAX_BYTES = 50 * 1024 * 1024
+DL_SLOW_LINE = "لسه بنزّل… الملف كبير شوية، استنى شوية كمان."
 _dl_tickets: dict[str, dict] = {}
 _dl_lock = threading.Lock()
 
@@ -5785,11 +5804,11 @@ def _dl_new_ticket(url: str) -> str:
     return token
 
 
-def _dl_peek(token: str) -> dict | None:
-    """يتأكد إن التذكرة لسه صالحة من غير ما يستهلكها.
+def _dl_take(token: str, *, keep: bool = False) -> dict | None:
+    """ياخد التذكرة مرة واحدة بس. منتهية أو مستعملة → None.
 
-    منيو الجودة بيتبني على نفس التذكرة، فلو استهلكناها في خطوة «فيديو»
-    كل زرار جودة بيبقى ميت من أول لحظة — ده بالظبط اللي حصل في الشات.
+    keep=True للضغطة اللي بتفتح سؤال بعده (فيديو ← جودة): بتقرا التذكرة من غير
+    ما تستهلكها. من غير كده الضغطة اللي بعدها بتلاقيها مستعملة وتقول «انتهت».
     """
     with _dl_lock:
         row = _dl_tickets.get(token)
@@ -5798,19 +5817,8 @@ def _dl_peek(token: str) -> dict | None:
         if row["used"] or time.time() - row["ts"] > DL_TICKET_TTL:
             _dl_tickets.pop(token, None)
             return None
-        return dict(row)
-
-
-def _dl_take(token: str) -> dict | None:
-    """ياخد التذكرة مرة واحدة بس. منتهية أو مستعملة → None."""
-    with _dl_lock:
-        row = _dl_tickets.get(token)
-        if not row:
-            return None
-        if row["used"] or time.time() - row["ts"] > DL_TICKET_TTL:
-            _dl_tickets.pop(token, None)
-            return None
-        row["used"] = True
+        if not keep:
+            row["used"] = True
         return dict(row)
 
 
@@ -5929,6 +5937,69 @@ def _media_cleanup(tmpdir: str) -> None:
     shutil.rmtree(tmpdir, ignore_errors=True)
 
 
+async def _dl_working(message, seconds: float, text: str) -> None:
+    """رسالة واحدة لو التنزيل خد وقت — عشان الشاشة ما تفضلش ساكتة ٣ دقايق."""
+    try:
+        await asyncio.sleep(seconds)
+        await _send(message, text)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _shrink_audio(path: str, limit: int = AUDIO_MAX_BYTES) -> str | None:
+    """يصغّر ملف الصوت اللي عدّى حد تيليجرام (٦٤k مونو) بدل ما نرفضه."""
+    try:
+        import imageio_ffmpeg
+        exe = imageio_ffmpeg.get_ffmpeg_exe()
+    except Exception:  # noqa: BLE001
+        exe = "ffmpeg"
+    out = os.path.splitext(path)[0] + "-small.mp3"
+    try:
+        proc = subprocess.run([exe, "-y", "-i", path, "-vn", "-ac", "1", "-b:a", "64k",
+                               "-ar", "44100", out], capture_output=True, text=True, timeout=240)
+    except Exception as exc:  # noqa: BLE001
+        log.info("SANAD_AUDIO shrink failed: %s", type(exc).__name__)
+        return None
+    if proc.returncode != 0 or not os.path.exists(out):
+        return None
+    if os.path.getsize(out) > limit:
+        try:
+            os.remove(out)
+        except OSError:
+            pass
+        return None
+    return out
+
+
+async def _dl_song_fallback(message, url: str) -> bool:
+    """يوتيوب مش بيرضى ينزّل من السيرفر: بدور على نفس الأغنية من مصدر تاني.
+
+    مش بنقول للمستخدم «دي الأغنية» وإحنا مش متأكدين — لازم تطابق ٠٫٧ على الأقل،
+    وإلا بنرجع ونقول الحقيقة.
+    """
+    try:
+        meta = await _video_meta(url)
+        artist, song = _clean_video_title(meta.get("title") or "", meta.get("author") or "")
+        query = f"{artist} {song}".strip()
+        if len(query) < 2:
+            return False
+        track, _alts = await _song_preview(query)
+        score = (track or {}).get("score", 0)
+        if not track or score < 0.7:
+            log.info("SANAD_DL fallback none score=%s", score)
+            return False
+        await _send(message, "يوتيوب مش بيسمح بالتنزيل من سيرفر البوت. دي نفس الأغنية من مصدر تاني:")
+        await _send_song_card(message, track)
+        sent = await _send_song(message, track)
+        log.info("SANAD_DL fallback source=%s score=%.2f sent=%s", track.get("source"), score, sent)
+        if not sent:
+            await _send(message, "لقيتها بس مش قادر أبعت الملف: %s" % (track.get("link") or ""))
+        return True
+    except Exception as exc:  # noqa: BLE001
+        log.info("SANAD_DL fallback failed: %s", type(exc).__name__)
+        return False
+
+
 async def _fetch_media(url: str, *, audio: bool = False, max_height: int | None = None,
                        client_hint: str = "") -> tuple[str, str] | tuple[None, str]:
     """بينزّل فيديو أو صوت واحد بس. بيرجّع (مسار، عنوان) أو (None، سبب).
@@ -5976,7 +6047,9 @@ async def _fetch_media(url: str, *, audio: bool = False, max_height: int | None 
     if proc.returncode != 0:
         reason = "refused"
         if ("confirm you're not a bot" in errtext or "sign in" in errtext or "cookies" in errtext
-                or "bot check" in errtext):
+                or "bot check" in errtext or "failed to extract any player response" in errtext
+                or "player response" in errtext or "po token" in errtext
+                or "unable to extract" in errtext):
             reason = "botcheck"
         elif "private" in errtext or "unavailable" in errtext or "not available" in errtext:
             reason = "unavailable"
@@ -6026,59 +6099,84 @@ async def _dl_send_video(message, url: str, want_q: int | None) -> None:
     steps: list[int | None] = [want_q] if want_q else [None]
     steps += [h for h in DL_QUALITY_STEPS if want_q is None or h < want_q]
     last = "refused"
-    for idx, height in enumerate(steps):
-        got = await _fetch_media(url, max_height=height)
-        path, extra = got if isinstance(got, tuple) and len(got) == 2 else (None, "refused")
-        if not path and extra in ("botcheck", "refused") and idx == 0:
-            got = await _fetch_media(url, max_height=height, client_hint="android")
+    ping = asyncio.create_task(_dl_working(message, 40, DL_SLOW_LINE))
+    try:
+        for idx, height in enumerate(steps):
+            got = await _fetch_media(url, max_height=height)
             path, extra = got if isinstance(got, tuple) and len(got) == 2 else (None, "refused")
-        if path:
-            title = extra or "فيديو"
-            note = ""
-            if want_q and height and height < want_q:
-                note = "نزّلته %dp بدل %dp عشان الحجم." % (height, want_q)
-            elif idx > 0:
-                note = "نزّلته %dp عشان الحجم يعدّي حد تيليجرام (٥٠ ميجا)." % (height or 360)
-            try:
-                size = os.path.getsize(path)
-                with open(path, "rb") as fh:
-                    await message.reply_video(
-                        video=InputFile(fh, filename=(title[:90] or "video") + ".mp4"),
-                        caption=((title[:170] + "\n\n" + note).strip() if note else title[:200]))
-                log.info("SANAD_VIDEO sent bytes=%d height=%s ms=%d", size, height or "best",
-                         int((time.perf_counter() - started) * 1000))
-            except Exception as exc:  # noqa: BLE001
-                log.info("SANAD_VIDEO send failed: %s", type(exc).__name__)
-                await _send(message, "نزّلت الفيديو بس مش قادر أبعته. جرّب تاني.")
-            finally:
+            if not path and extra in ("botcheck", "refused") and idx == 0:
+                got = await _fetch_media(url, max_height=height, client_hint="android")
+                path, extra = got if isinstance(got, tuple) and len(got) == 2 else (None, "refused")
+            if path:
+                title = extra or "فيديو"
+                note = ""
+                if want_q and height and height < want_q:
+                    note = "نزّلته %dp بدل %dp عشان الحجم." % (height, want_q)
+                elif idx > 0:
+                    note = "نزّلته %dp عشان الحجم يعدّي حد تيليجرام (٥٠ ميجا)." % (height or 360)
                 try:
-                    os.remove(path)
-                except OSError:
-                    pass
-            return
-        last = extra
-        if extra != "too_big":
-            break
+                    size = os.path.getsize(path)
+                    with open(path, "rb") as fh:
+                        await message.reply_video(
+                            video=InputFile(fh, filename=(title[:90] or "video") + ".mp4"),
+                            caption=((title[:170] + "\n\n" + note).strip() if note else title[:200]))
+                    log.info("SANAD_VIDEO sent bytes=%d height=%s ms=%d", size, height or "best",
+                             int((time.perf_counter() - started) * 1000))
+                except Exception as exc:  # noqa: BLE001
+                    log.info("SANAD_VIDEO send failed: %s", type(exc).__name__)
+                    await _send(message, "نزّلت الفيديو بس مش قادر أبعته. جرّب تاني.")
+                finally:
+                    try:
+                        os.remove(path)
+                    except OSError:
+                        pass
+                return
+            last = extra
+            if extra != "too_big":
+                break
+    finally:
+        ping.cancel()
     log.info("SANAD_VIDEO told_user reason=%s", last)
     await _send(message, _dl_fail_text(last, url))
 
 
 async def _dl_send_audio(message, url: str) -> None:
     started = time.perf_counter()
-    got = await _fetch_media(url, audio=True)
-    path, extra = got if isinstance(got, tuple) and len(got) == 2 else (None, "refused")
-    if not path and extra in ("botcheck", "refused"):
-        got = await _fetch_media(url, audio=True, client_hint="android")
+    ping = asyncio.create_task(_dl_working(message, 40, DL_SLOW_LINE))
+    try:
+        got = await _fetch_media(url, audio=True)
         path, extra = got if isinstance(got, tuple) and len(got) == 2 else (None, "refused")
+        if not path and extra in ("botcheck", "refused"):
+            got = await _fetch_media(url, audio=True, client_hint="android")
+            path, extra = got if isinstance(got, tuple) and len(got) == 2 else (None, "refused")
+    finally:
+        ping.cancel()
     if not path:
+        if extra in ("botcheck", "refused", "unavailable", "no_output") and _is_youtube_link(url):
+            if await _dl_song_fallback(message, url):
+                return
         await _send(message, _dl_fail_text(extra, url))
         return
-    title = extra or "صوت"
+    note = ""
     try:
+        if os.path.getsize(path) > AUDIO_MAX_BYTES:
+            small = await asyncio.to_thread(_shrink_audio, path)
+            if not small:
+                log.info("SANAD_AUDIO too big bytes=%d", os.path.getsize(path))
+                await _send(message, "الصوت أكبر من حد تيليجرام (٥٠ ميجا) حتى بعد ما صغّرته. "
+                                     "جرّب فيديو أقصر.")
+                return
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+            path = small
+            note = "\nصغّرته ٦٤k عشان يعدّي حد تيليجرام."
+        title = extra or "صوت"
         size = os.path.getsize(path)
         with open(path, "rb") as fh:
             await message.reply_audio(audio=InputFile(fh, filename=(title[:90] or "audio") + ".mp3"),
-                                      title=title[:64], caption="الصوت من الفيديو 🎧")
+                                      title=title[:64], caption="الصوت من الفيديو 🎧" + note)
         log.info("SANAD_AUDIO sent bytes=%d ms=%d", size, int((time.perf_counter() - started) * 1000))
     except Exception as exc:  # noqa: BLE001
         log.info("SANAD_AUDIO send failed: %s", type(exc).__name__)
@@ -6101,6 +6199,7 @@ async def _dl_send_images(message, url: str) -> None:
             *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
         await asyncio.wait_for(proc.communicate(), timeout=VIDEO_TIMEOUT)
     except asyncio.TimeoutError:
+        _media_cleanup(tmpdir)
         await _send(message, VIDEO_FAIL_LINES["timeout"])
         return
     files = sorted(p for p in Path(tmpdir).glob("*") if p.suffix.lower() in
@@ -6117,6 +6216,7 @@ async def _dl_send_images(message, url: str) -> None:
         except Exception as exc:  # noqa: BLE001
             log.info("SANAD_IMAGES send failed: %s", type(exc).__name__)
             break
+    _media_cleanup(tmpdir)
     log.info("SANAD_IMAGES sent=%d of=%d", sent, len(files))
     if not sent:
         await _send(message, "لقيت صور بس مش قادر أبعتها. جرّب تاني.")
@@ -6140,7 +6240,7 @@ async def on_dl_choice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
             pass
         return
     if action == "dlv":
-        row = _dl_peek(token)
+        row = _dl_take(token, keep=True)
         if row is None:
             await query.answer("الأزرار دي انتهت بعد ١٠ دقايق. ابعت اللينك تاني وأنا أعملك أزرار جديدة.", show_alert=True)
             return
@@ -7399,7 +7499,9 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
     social = _discovery_link(text)
     vidlink = _is_video_link(text)
-    vidsong = vidlink if (vidlink and _wants_video_song(text)) else None
+    # «نزّل الصوت / mp3» طلب تنزيل مش سؤال عن اسم الأغنية: يروح لمسار التنزيل
+    vidsong = (vidlink if (vidlink and _wants_video_song(text) and not _dl_wants_file(text))
+               else None)
     song = _song_intent(text)
     catalog = _catalog_route(text)
     in_cv = cv_get(user.id) is not None
@@ -7407,7 +7509,8 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     script = re.fullmatch(r"سكريبت(?: +(.+))?",text,re.S) if not in_cv else None
     clarify = re.fullmatch(r"مش دي[،, ]+بصوت\s+([^\n<>]{1,60})", text)
     deterministic = (social is not None or song is not None or catalog is not None
-                     or quick is not None or clarify is not None or vidsong is not None)
+                     or quick is not None or clarify is not None or vidsong is not None
+                     or vidlink is not None)
     if not await _gate(update, context, requires_model=not deterministic):
         return
 
@@ -7712,11 +7815,16 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await _send(message,'أقدر أفتح لينك منشور مباشر من تيك توك أو إنستجرام أو فيسبوك، لكن مش هفتح لينكات تانية من هنا. ممكن تبعت الملف نفسه لو عندك إذن باستخدامه.')
         return
 
-    if _wants_download(text) and (first_url(text) or "mp3" in text.lower() or "mp4" in text.lower()):
-        await _send(
-            message,
-            DOWNLOAD_REFUSAL,
-        )
+    # طلب تنزيل من غير لينك: نقوله إيه اللي محتاجينه بدل ما نسيبه للموديل
+    if (_wants_download(text) and not first_url(text)
+            and any(w in text for w in DL_MEDIA_WORDS)):
+        await _send(message, "ابعت لينك الفيديو أو الأغنية وأنا أنزّلهولك — يوتيوب وتيك توك "
+                             "وإنستجرام وفيسبوك وX. ولو الملف على جهازك ابعتهولي هنا على طول.")
+        return
+
+    # لينك مش من منصة فيديو معروفة + طلب تنزيل: منيو التنزيل برضه، مش رفض
+    if _wants_download(text) and first_url(text) and not _wants_note(text):
+        await _dl_menu(message, first_url(text))
         return
 
     if script:
@@ -8761,12 +8869,7 @@ async def on_mp3(update, context) -> None:
 
 async def on_video(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     message = update.effective_message
-    if _wants_download(message.caption or ""):
-        await _send(
-            message,
-            DOWNLOAD_REFUSAL,
-        )
-        return
+    # «نزّل الصوت من الفيديو ده» مش رفض: ده بالظبط اللي الزرار بيعمله
     await _mp3_button(update, context)
 
 
@@ -14804,6 +14907,15 @@ def register(app: Application) -> None:
 _BOT_STATE: dict = {"polling": False, "started_at": 0.0, "stopped_at": 0.0}
 
 
+def _ytdlp_version() -> str:
+    """إصدار yt-dlp اللي شغال فعلاً — أسرع سبب لتنزيل باظ."""
+    try:
+        from importlib.metadata import version
+        return version("yt-dlp")
+    except Exception:  # noqa: BLE001
+        return "none"
+
+
 def _mark_bot_polling(running: bool) -> None:
     _BOT_STATE["polling"] = bool(running)
     if running:
@@ -14818,7 +14930,7 @@ def _health_payload() -> tuple[int, bytes]:
     """٢٠٠ بس لو التليجرام شغال فعلاً، وغير كده ٥٠٣ — الحقيقة مش طمأنة كدابة."""
     if _BOT_STATE["polling"]:
         up = int(max(0, time.time() - (_BOT_STATE["started_at"] or time.time())))
-        return 200, f"sanad ok polling=1 uptime_s={up}".encode()
+        return 200, f"sanad ok polling=1 uptime_s={up} ytdlp={_ytdlp_version()}".encode()
     since = _BOT_STATE["stopped_at"]
     detail = f" stopped_ago_s={int(time.time() - since)}" if since else ""
     return 503, f"sanad down polling=0{detail}".encode()

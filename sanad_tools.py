@@ -153,11 +153,26 @@ def percentage(text: str) -> str | None:
 CONV_RE = re.compile(r"([\d.]+)\s*([^\d\s]+(?:\s[^\d\s]+)?)\s*(?:الى|إلى|لـ|في|to)\s*([^\d\s]+(?:\s[^\d\s]+)?)")
 
 
+def _lam_unit(raw: str) -> str:
+    """«10 متر للقدم» و«5 كلم لمتر»: اللام ملزوقة بالوحدة، وأحيانًا مع «ال»."""
+    temp = ("فهرنهايت", "مئوي", "سيلزيوس", "درجة", "درجه")
+
+    def known(word: str) -> bool:
+        return word in UNITS or any(t in word for t in temp)
+
+    def repl(mm):
+        cand = mm.group(1)
+        while cand.startswith("ل"):
+            cand = cand[1:]
+        if cand.startswith("ال") and known(cand[2:]):
+            cand = cand[2:]
+        return (" لـ " + cand) if known(cand) else mm.group(0)
+    return re.sub(r"\sل([\u0621-\u064A]+)", repl, raw)
+
+
 def convert(text: str) -> str | None:
     raw = _norm(text).replace("كم يساوي", "").replace("حوّل", "").replace("حول", "")
-    # «5 كلم لمتر»: اللام ملزوقة بالوحدة، فنفصلها عشان CONV_RE يشوفها
-    raw = re.sub(r"\sل([\u0621-\u064A]+)",
-                 lambda mm: (" لـ " + mm.group(1)) if mm.group(1) in UNITS else mm.group(0), raw)
+    raw = _lam_unit(raw)
     m = CONV_RE.search(raw)
     if not m:
         return None
