@@ -172,7 +172,7 @@ def _img(seed: int = 0, w: int = 600, h: int = 800) -> bytes:
 
 RESULTS: list[tuple[str, str, str, str]] = []
 
-_PROVIDER_DOWN = ("خدمة الرد مش متاحة", "مقدرتش أطلع الملخص", "حصة خدمة الذكاء الاصطناعي", "البوت لسه بيتظبط",
+_PROVIDER_DOWN = ("خدمة الرد مش متاحة", "مقدرتش أطلع الملخص", "مقدرتش أطلع القسم ده", "حصة خدمة الذكاء الاصطناعي", "البوت لسه بيتظبط",
                   "مش قادر أوصل", "provider_unavailable", "الصوت مش راضي يتسجل")
 
 
@@ -389,9 +389,22 @@ async def main() -> int:
     await _run("PDF ممسوح", "ملف ملزمة صفحاته صور", _scan_flow, _scan_check, uid=OWNER)
 
     # ---------- مسألة من صورة ----------
+    def _problem_image() -> bytes:
+        """مسألة مكتوبة فعلًا (زي solve_probe) بدل مربع ملوّن — الفحص لازم يختبر الميزة."""
+        from PIL import Image as _Image, ImageDraw as _Draw
+        img = _Image.new("RGB", (900, 420), "white")
+        draw = _Draw.Draw(img)
+        y = 40
+        for line in ("حل المعادلة:", "3x + 5 = 20", "", "ثم اوجد قيمة 2x + 1"):
+            draw.text((40, y), line, fill="black")
+            y += 80
+        buf = io.BytesIO()
+        img.save(buf, format="PNG")
+        return buf.getvalue()
+
     async def _solve_flow(upd, ctx):
         upd.effective_message.caption = "حل المسألة"
-        await bot._handle_file_payload(upd, ctx, _img(2), "image/jpeg", "problem.jpg",
+        await bot._handle_file_payload(upd, ctx, _problem_image(), "image/png", "problem.png",
                                       SETTINGS)
 
     def _solve_check(upd, got):

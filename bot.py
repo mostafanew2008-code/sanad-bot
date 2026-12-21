@@ -13548,11 +13548,24 @@ LESSON_SUMMARY_SYSTEM = """انت بتلخّص ملازم دراسية مصري�
 اكتب ملخص قصير بعربي بسيط مفهوم (مش فصحى ثقيلة): أهم ٥-٧ سطور بس.
 من غير مقدمات ولا «الملخص:» ولا كلام عن نفسك. من غير أي معلومات من برّه النص."""
 
+LESSON_ONE_SYSTEM = """انت بتذاكر لطالب مصري من ملزمة قصيرة (قسم واحد).
+هتطلع تلات حاجات بالترتيب في رد واحد:
+الملخص: ٣-٥ سطور قصيرة.
+أهم النقاط: ٣-٥ نقط، كل نقطة سطر.
+أسئلة: سؤالين على الأقل متوقعين في الامتحان من النص ده بالظبط، وتحت كل سؤال إجابة قصيرة في سطر.
+ممنوع أي معلومة من برّه النص، وممنوع تخلص الرد قبل ما تكتب الأسئلة."""
+
 LESSON_SECTION_SYSTEM = """انت بتذاكر لطالب مصري من ملزمة.
 من النص اللي هيوصلك اطلع بالترتيب:
 أهم النقاط: ٣-٥ نقط، كل نقطة سطر واحد قصير.
 أسئلة: سؤالين متوقعين في الامتحان من النص ده بالظبط، وتحت كل سؤال إجابة قصيرة في سطر.
 ممنوع أي معلومة من برّه النص، وممنوع شرح زيادة."""
+
+
+def lesson_has_questions(part: str) -> bool:
+    """هل الرد فيه أسئلة فعلًا؟ (الأسئلة هي أهم حاجة في القسم)"""
+    low = part or ""
+    return "سؤال" in low or "؟" in low or "?" in low
 
 
 def lesson_split(text: str, max_sections: int = LESSON_MAX_SECTIONS,
@@ -13642,14 +13655,42 @@ async def _lesson_pack(update: Update, context: ContextTypes.DEFAULT_TYPE, text:
     await _send(message, f"قريت {_ar_num(len(text))} حرف، هقسّمها "
                          f"{_ar_num(len(sections))} قسم وأطلعلك ملخص وأسئلة.")
     summary = ""
-    try:
-        head = text[:LESSON_SUMMARY_CHARS]
-        reply = await chat(settings, LESSON_SUMMARY_SYSTEM, [], f"نص الملزمة:\n{head}",
-                           max_tokens=400, profile="smart")
-        summary = _strip_prompt_echo(_plain(reply.text), LESSON_SUMMARY_SYSTEM)[0]
-    except Exception as exc:  # noqa: BLE001
-        log.warning("SANAD_STUDY summary_failed %s", type(exc).__name__)
-    if summary:
+    one_section = len(sections) == 1
+    if one_section:
+        # مادة قصيرة: نداء واحد بيطلع الملخص والنقاط والأسئلة مع بعض
+        part = ""
+        for attempt in range(LESSON_SECTION_TRIES):
+            if attempt:
+                await asyncio.sleep(LESSON_SECTION_BACKOFF * attempt)
+            try:
+                reply = await chat(settings, LESSON_ONE_SYSTEM, [],
+                                   f"نص الملزمة:\n{sections[0][:LESSON_SUMMARY_CHARS]}",
+                                   max_tokens=900, profile="smart")
+                part = _strip_prompt_echo(_plain(reply.text), LESSON_ONE_SYSTEM)[0].strip()
+            except Exception as exc:  # noqa: BLE001
+                log.warning("SANAD_STUDY one_failed attempt=%s err=%s", attempt + 1,
+                            type(exc).__name__)
+                continue
+            if part and lesson_has_questions(part):
+                break
+        if part:
+            await _send(message, _study_trim(part))
+            if not lesson_has_questions(part):
+                await _send(message, "الأسئلة مطلعتش مع القسم ده. اكتب /review لو عايز أسئلة "
+                                     "من الملزمة، أو ابعت الملف تاني.")
+        else:
+            await _send(message, "مقدرتش أطلع القسم ده دلوقتي. جرّب تبعته تاني بعد شوية.")
+            return True
+        summary = part
+    else:
+        try:
+            head = text[:LESSON_SUMMARY_CHARS]
+            reply = await chat(settings, LESSON_SUMMARY_SYSTEM, [], f"نص الملزمة:\n{head}",
+                               max_tokens=400, profile="smart")
+            summary = _strip_prompt_echo(_plain(reply.text), LESSON_SUMMARY_SYSTEM)[0]
+        except Exception as exc:  # noqa: BLE001
+            log.warning("SANAD_STUDY summary_failed %s", type(exc).__name__)
+    if summary and not one_section:
         await _send(message, "الملخص:\n" + _study_trim(summary, 2500))
 
     # الأقسام بتتبعت مع بعض (٣ في نفس الوقت) — أسرع بكتير من واحدة ورا التانية
@@ -13683,14 +13724,19 @@ async def _lesson_pack(update: Update, context: ContextTypes.DEFAULT_TYPE, text:
             return 0
 
     # كل قسم بيتبعت أول ما يخلص (مش بعد ما كلهم يخلصوا) — الإحساس بالسرعة أهم من الترتيب
-    made = 0
-    tasks = [asyncio.ensure_future(one(i, sec)) for i, sec in enumerate(sections, 1)]
-    for finished in asyncio.as_completed(tasks):
-        index = await finished
-        if not index:
-            continue
-        await _send(message, f"القسم {_ar_num(index)}:\n" + _study_trim(parts[index - 1]))
-        made += 1
+    made = 1 if one_section else 0
+    failed: list[int] = []
+    parts: list[str] = [""] * len(sections)
+    if one_section:
+        parts[0] = summary          # القسم الواحد اتعمل فوق في نداء واحد
+    else:
+        tasks = [asyncio.ensure_future(one(i, sec)) for i, sec in enumerate(sections, 1)]
+        for finished in asyncio.as_completed(tasks):
+            index = await finished
+            if not index:
+                continue
+            await _send(message, f"القسم {_ar_num(index)}:\n" + _study_trim(parts[index - 1]))
+            made += 1
     if failed:
         # مفيش قسم ناقص بيتحسب، والطالب بيتقاله بالظبط إيه اللي مطلعش
         missing = "، ".join(_ar_num(n) for n in sorted(failed))

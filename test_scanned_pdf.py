@@ -58,6 +58,10 @@ async def fake_chat(settings, system, convo, prompt, **kw):
     CALLS.append(system)
     if system == bot.OCR_SYSTEM:
         return SimpleNamespace(text="الحرارة بتنتقل من الأسخن للأبرد. " * 12)
+    if system == bot.LESSON_ONE_SYSTEM:
+        return SimpleNamespace(text="الملخص: الحرارة والضغط.\n"
+                                "أهم النقاط:\n1. الحرارة طاقة\n"
+                                "أسئلة:\nس: إيه الحرارة؟\nج: طاقة.")
     if system == bot.LESSON_SUMMARY_SYSTEM:
         return SimpleNamespace(text="الملخص: الحرارة والضغط.")
     return SimpleNamespace(text="أهم النقاط:\n1. الحرارة طاقة\nأسئلة:\nس: إيه الحرارة؟\nج: طاقة.")
@@ -81,7 +85,8 @@ async def main() -> None:
     assert handled is True
     out = " ".join(upd.effective_message.sent)
     assert "الملخص" in out and "أهم النقاط" in out, out[:200]
-    assert len([c for c in CALLS if c == bot.LESSON_SUMMARY_SYSTEM]) == 1
+    assert len([c for c in CALLS if c in (bot.LESSON_SUMMARY_SYSTEM,
+                                          bot.LESSON_ONE_SYSTEM)]) == 1, CALLS
 
     # ------------------------------------------------------------ 3) لما التحويل مش متاح
     original = pdf.render_pages

@@ -50,6 +50,10 @@ async def fake_chat(settings, system, convo, prompt, **kw):
     CALLS.append(system)
     if system == bot.LECTURE_ASR_SYSTEM:
         return SimpleNamespace(text="الدكتور بيشرح قانون نيوتن التاني. " * 6)
+    if system == bot.LESSON_ONE_SYSTEM:
+        return SimpleNamespace(text="الملخص: الحرارة والضغط.\n"
+                                "أهم النقاط:\n1. الحرارة طاقة\n"
+                                "أسئلة:\nس: إيه الحرارة؟\nج: طاقة.")
     if system == bot.LESSON_SUMMARY_SYSTEM:
         return SimpleNamespace(text="الملخص: قانون نيوتن التاني.")
     return SimpleNamespace(text="أهم النقاط:\n1. القوة = الكتلة × العجلة\nأسئلة:\nس: إيه القانون؟\nج: F=ma")
