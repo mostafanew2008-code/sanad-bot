@@ -2454,7 +2454,7 @@ def _latin_heavy(text: str) -> bool:
 
 
 def clean_reply(body: str, user_name: str | None = None,
-                source_text: str = "") -> tuple[str, dict]:
+                source_text: str = "", latin_ok: bool = False) -> tuple[str, dict]:
     """ينضّف الرد: بلاسهولدر، إنجليزي مسرّب، اسم لاتيني، إيموجي غريب، وكلمة معلّقة.
 
     بيرجع (النص، {"removed": bool, "mostly_latin": bool}).
@@ -2478,21 +2478,28 @@ def clean_reply(body: str, user_name: str | None = None,
             removed = True
             reasons.append("bullets")
             continue
-        if user_arabic and _LATIN_WORD_RE.search(line):
+        if user_arabic and not latin_ok and _LATIN_WORD_RE.search(line):
             sentences = re.split(r"(?<=[.!?؟])\s+", line)
             kept = []
             for sentence in sentences:
                 latin_words = _LATIN_WORD_RE.findall(sentence)
                 if len(latin_words) >= 3 and not _ARABIC_RE.search(sentence):
                     removed = True
+                    reasons.append("latin")
                     continue
                 kept.append(sentence)
             line = " ".join(kept)
             if not line.strip():
                 removed = True
+                reasons.append("latin")
                 continue
         out_lines.append(line)
     out = "\n".join(out_lines).strip()
+
+    # أسماء لاتينية → عربي (اسم المستخدم نفسه الأول). مش في الترجمة: الاسم جزء من النص.
+    if latin_ok:
+        out = re.sub(r"\s{2,}", " ", out).strip()
+        return out, {"removed": removed, "mostly_latin": False, "reason": ""}
 
     # أسماء لاتينية → عربي (اسم المستخدم نفسه الأول)
     def _name_sub(match: re.Match) -> str:
@@ -4559,7 +4566,7 @@ async def _answer(update: Update, context: ContextTypes.DEFAULT_TYPE, system: st
                   prompt: str, attachments: list[Attachment] | None = None,
                   max_tokens: int = 400, remember: str | None = None,
                   suffix: str = "", mode: str = "chat", deliberate: bool = False,
-                  model_profile: str = "auto") -> str | None:
+                  model_profile: str = "auto", latin_ok: bool = False) -> str | None:
     """القلب المشترك: يبعت للموديل، يحفظ في الذاكرة، ويرد على المستخدم."""
     settings = _settings(context)
     message = update.effective_message
@@ -4649,10 +4656,11 @@ async def _answer(update: Update, context: ContextTypes.DEFAULT_TYPE, system: st
 
     try:
         body = _voice_text(reply.text, want_transcript=_wants_transcript(prompt)) if mode == "voice" else _plain(reply.text)
-        body, _clean = clean_reply(body, getattr(user, "first_name", None), prompt)
+        body, _clean = clean_reply(body, getattr(user, "first_name", None), prompt,
+                                   latin_ok=latin_ok)
         if _clean["removed"]:
             log.warning("SANAD_REPLY cleaned u=%s", uid_tag(user.id))
-        if _clean["mostly_latin"] and mode == "chat":
+        if _clean["mostly_latin"] and mode == "chat" and not latin_ok:
             # الرد طلع إنجليزي واللي بيكلمه كتب عربي: محاولة واحدة تانية بالعربي
             log.warning("SANAD_REPLY latin_leak u=%s", uid_tag(user.id))
             try:
@@ -4668,9 +4676,10 @@ async def _answer(update: Update, context: ContextTypes.DEFAULT_TYPE, system: st
                     body, _clean = retry_body, _retry_clean
             except Exception as exc:  # noqa: BLE001
                 log.info("SANAD_REPLY retry_failed %s", type(exc).__name__)
-        if _clean["mostly_latin"]:
+        if _clean["mostly_latin"] and not latin_ok:
             body = "حقك عليا، مش قادر أرد على ده بالعربي دلوقتي. قولي تاني بطريقة تانية."
-        if (_clean.get("reason") == "bullets" or (not body and _clean["removed"])) and mode == "chat":
+        if ((_clean.get("reason") == "bullets" or (not body and _clean["removed"]))
+                and mode == "chat" and not latin_ok):
             # الموديل رد بقايمة أو نص اتفضّى: محاولة واحدة تانية بجملة واحدة دافئة
             log.warning("SANAD_REPLY list_leak u=%s", uid_tag(user.id))
             try:
@@ -7322,7 +7331,7 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         target = translate_target(text) or translate_default_target(source)
         await _answer(update, context, TRANSLATE_SYSTEM,
                       f"اللغة الهدف: {target}\nالنص:\n{source[:2000]}",
-                      max_tokens=900, remember="(ترجمة)")
+                      max_tokens=900, remember="(ترجمة)", latin_ok=True)
         bump(user.id, "msgs")
         return
 
@@ -12190,7 +12199,7 @@ async def cmd_tr(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     target = target or translate_default_target(source)
     await _answer(update, context, TRANSLATE_SYSTEM,
                   f"اللغة الهدف: {target}\nالنص:\n{source[:2000]}",
-                  max_tokens=900, remember="(ترجمة)")
+                  max_tokens=900, remember="(ترجمة)", latin_ok=True)
 
 
 # ------------------------------------------------------------------ الطقس والتوقعات

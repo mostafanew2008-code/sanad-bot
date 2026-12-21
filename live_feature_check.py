@@ -203,6 +203,10 @@ async def _run(feature: str, sent: str, coro, check, uid: int = UID) -> None:
     if _provider_down(got):
         record(feature, sent, got, True, "SKIP — المزوّد مش متاح")
         return
+    fallback = _fallback(got)
+    if fallback:
+        record(feature, sent, got, False, "رد اعتذار/فشل: " + fallback)
+        return
     try:
         ok, note = check(upd, got)
     except Exception as exc:  # noqa: BLE001
@@ -210,7 +214,20 @@ async def _run(feature: str, sent: str, coro, check, uid: int = UID) -> None:
     record(feature, sent, got, ok, note)
 
 
-_FALLBACK_MARKERS = ("مش قادر أرد على ده", "حقك عليا، مش قادر")
+# ردود اعتذار/فشل: لو ظهرت يبقى الحالة فشلت، مش نجحت لأن الرد عربي وغير فاضي
+_FALLBACK_MARKERS = (
+    "مش قادر أرد على ده", "حقك عليا، مش قادر",
+    "مش هبعتلك نص فيه مكان فاضي", "الرد طلع فاضي",
+    "حصة خدمة الذكاء", "الرد على الفويس ماطلعش كامل",
+    "الخدمة مقدرتش تعالج المحتوى",
+)
+
+
+def _fallback(text: str) -> str:
+    for marker in _FALLBACK_MARKERS:
+        if marker in (text or ""):
+            return marker
+    return ""
 
 
 def _translated(upd, got):
@@ -220,6 +237,10 @@ def _translated(upd, got):
     for marker in _FALLBACK_MARKERS:
         if marker in got:
             return False, "رد الاعتذار الجاهز بدل الترجمة"
+    letters = [ch for ch in got if ch.isalpha()]
+    latin = sum(1 for ch in letters if ch.isascii())
+    if not letters or latin / len(letters) < 0.5:
+        return False, "مفيش ترجمة إنجليزي"
     return True, ""
 
 
