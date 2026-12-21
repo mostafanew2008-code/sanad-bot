@@ -420,6 +420,18 @@ async def main() -> int:
 
     await _run("ملزمة", "ملف ملزمة فيزياء", _study_flow, _study_check, uid=OWNER)
 
+    # ---------- مكتبة المواد ----------
+    async def _library_flow(upd, ctx):
+        bot.lesson_save(OWNER, "حرارة", "ملخص", ["قسم"], subject="فيزياء", doctor="د. أحمد")
+        ctx.args = []
+        await bot.cmd_library(upd, ctx)
+
+    def _library_check(upd, got):
+        return ("مكتبتك" in got and "فيزياء" in got,
+                "" if "فيزياء" in got else "المادة مش ظاهرة")
+
+    await _run("مكتبة", "/library", _library_flow, _library_check, uid=OWNER)
+
     # ---------- كروت المراجعة ----------
     async def _review_flow(upd, ctx):
         pack = bot.lesson_save(OWNER, "فيزياء", "ملخص", ["قسم"])

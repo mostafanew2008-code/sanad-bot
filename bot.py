@@ -13534,7 +13534,9 @@ async def _lesson_pack(update: Update, context: ContextTypes.DEFAULT_TYPE, text:
     if not summary and not made:
         await _send(message, "مقدرتش أطلع الملخص دلوقتي. جرّب تبعتها تاني بعد شوية.")
         return True
-    pack_id = lesson_save(user.id, title or (source or "ملزمة"), summary, sections, source=source)
+    subject, doctor = library_meta_from_caption(getattr(message, "caption", "") or title or "")
+    pack_id = lesson_save(user.id, title or (source or "ملزمة"), summary, sections,
+                          subject=subject, doctor=doctor, source=source)
     made_cards = await review_make_cards(update, context, user.id, pack_id, text)
     tail = (f"وعملتلك {_ar_num(made_cards)} كروت مراجعة، اكتب /review تبدأ بيها."
             if made_cards else "اكتب /lesson تشوف اللي عندك.")
@@ -13632,6 +13634,158 @@ async def review_make_cards(update: Update, context: ContextTypes.DEFAULT_TYPE,
         return 0
     cards = review_parse_cards(_plain(reply.text))
     return review_save(owner_id, pack_id, cards)
+
+
+# ======================================================================
+# مكتبة المواد: ملازم ومحاضرات مرتبة بالمادة والدكتور وبتبحث فيها
+# ======================================================================
+
+LIBRARY_SUBJECTS = ("رياضيات", "فيزياء", "كيمياء", "أحياء", "احياء", "عربي", "إنجليزي",
+                    "انجليزي", "تاريخ", "جغرافيا", "فلسفة", "علم نفس", "برمجة", "اقتصاد",
+                    "دين", "تربية رياضية")
+
+
+def library_meta_from_caption(caption: str) -> tuple[str, str]:
+    """«ملزمة فيزياء د. أحمد» → (فيزياء, د. أحمد)."""
+    text = (caption or "").strip()
+    if not text:
+        return "", ""
+    subject = ""
+    for name in LIBRARY_SUBJECTS:
+        if name in text:
+            subject = name
+            break
+    doctor = ""
+    match = re.search(r"(?:د\.|دكتور|دكتورة|أ\.د\.?)\s*([^\n،,]{2,40})", text)
+    if match:
+        doctor = re.sub(r"\s+(?:ملزمة|ملزمه|محاضرة|محاضره)\s*$", "", match.group(0)).strip()
+    return subject[:40], doctor[:60]
+
+
+def lesson_set_meta(pack_id: int, owner_id: int, subject: str = "", doctor: str = "") -> None:
+    with _lock:
+        if subject:
+            _db().execute("UPDATE lesson_packs SET subject = ? WHERE id = ? AND owner_id = ?",
+                          (subject[:60], int(pack_id), int(owner_id)))
+        if doctor:
+            _db().execute("UPDATE lesson_packs SET doctor = ? WHERE id = ? AND owner_id = ?",
+                          (doctor[:60], int(pack_id), int(owner_id)))
+        _db().commit()
+
+
+def lesson_latest(owner_id: int) -> dict | None:
+    with _lock:
+        row = _db().execute("SELECT * FROM lesson_packs WHERE owner_id = ? ORDER BY id DESC"
+                            " LIMIT 1", (int(owner_id),)).fetchone()
+    return dict(row) if row else None
+
+
+def library_rows(owner_id: int, subject: str = "", doctor: str = "") -> list[dict]:
+    query = ("SELECT id, title, subject, doctor, created_at FROM lesson_packs WHERE owner_id = ?")
+    params: list = [int(owner_id)]
+    if subject:
+        query += " AND subject LIKE ?"
+        params.append(f"%{subject}%")
+    if doctor:
+        query += " AND doctor LIKE ?"
+        params.append(f"%{doctor}%")
+    query += " ORDER BY id DESC LIMIT 30"
+    with _lock:
+        rows = _db().execute(query, params).fetchall()
+    return [dict(r) for r in rows]
+
+
+def library_search(owner_id: int, term: str) -> list[dict]:
+    like = f"%{term}%"
+    with _lock:
+        rows = _db().execute(
+            "SELECT id, title, subject, doctor FROM lesson_packs WHERE owner_id = ?"
+            " AND (title LIKE ? OR summary LIKE ? OR sections LIKE ?) ORDER BY id DESC LIMIT 15",
+            (int(owner_id), like, like, like)).fetchall()
+    return [dict(r) for r in rows]
+
+
+def library_subjects(owner_id: int) -> list[tuple[str, int]]:
+    with _lock:
+        rows = _db().execute(
+            "SELECT CASE WHEN subject IS NULL OR subject = '' THEN 'من غير مادة' ELSE subject END"
+            " AS name, COUNT(*) FROM lesson_packs WHERE owner_id = ? GROUP BY name"
+            " ORDER BY COUNT(*) DESC", (int(owner_id),)).fetchall()
+    return [(row["name"], int(row[1])) for row in rows]
+
+
+async def cmd_library(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """«/library» — مكتبتك، و«/library فيزياء» تفلتر، و«/library دوّر ضغط» تبحث."""
+    message = update.effective_message
+    user = update.effective_user
+    args = [a.strip() for a in (context.args or []) if a.strip()]
+    if args and args[0] in ("دوّر", "دور", "search", "ابحث"):
+        term = " ".join(args[1:]).strip()
+        if len(term) < 2:
+            await _send(message, "اكتب اللي بتدور عليه: /library دوّر ضغط")
+            return
+        hits = library_search(user.id, term)
+        if not hits:
+            await _send(message, f"مفيش حاجة فيها «{term}» في مكتبتك.")
+            return
+        lines = [f"«{term}» موجود في:"]
+        for row in hits:
+            extra = " — ".join(x for x in (row.get("subject"), row.get("doctor")) if x)
+            lines.append(f"#{row['id']} {row['title']}" + (f" ({extra})" if extra else ""))
+        await _send(message, "\n".join(lines)[:3800])
+        return
+
+    if args:
+        subject, doctor = "", ""
+        rest = " ".join(args)
+        for name in LIBRARY_SUBJECTS:
+            if name in rest:
+                subject = name
+                break
+        found = re.search(r"(?:د\.|دكتور|دكتورة)\s*([^\n،,]{2,40})", rest)
+        if found:
+            doctor = found.group(0).strip()
+        rows = library_rows(user.id, subject, doctor)
+        label = " ".join(x for x in (subject, doctor) if x) or "كده"
+        if not rows:
+            await _send(message, f"مفيش حاجة عندك في «{label}». "
+                                 "لو لسه مسمّيتش المادة: /tag فيزياء د. أحمد")
+            return
+        lines = [f"مكتبتك — {label}:"]
+        for row in rows:
+            lines.append(f"#{row['id']} {row['title']} — {str(row['created_at'])[:10]}")
+        await _send(message, "\n".join(lines)[:3800])
+        return
+
+    subjects = library_subjects(user.id)
+    if not subjects:
+        await _send(message, "مكتبتك فاضية. ابعت ملزمة أو محاضرة وأنا أحفظها وأرتّبها بالمادة.")
+        return
+    lines = ["مكتبتك:"]
+    for name, count in subjects:
+        lines.append(f"• {name} — {_ar_num(count)}")
+    lines.append("اكتب /library فيزياء تشوف ملازم المادة، أو /library دوّر كلمة تبحث في كل حاجة.")
+    await _send(message, "\n".join(lines)[:3800])
+
+
+async def cmd_tag(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """«/tag فيزياء د. أحمد» — يسمّي آخر ملزمة بمادتها ودكتورها."""
+    message = update.effective_message
+    user = update.effective_user
+    args = " ".join(context.args or []).strip()
+    pack = lesson_latest(user.id)
+    if pack is None:
+        await _send(message, "مفيش ملزمة أسمّيها. ابعت ملزمة الأول.")
+        return
+    if not args:
+        await _send(message, "اكتب المادة والدكتور: /tag فيزياء د. أحمد")
+        return
+    subject, doctor = library_meta_from_caption(args)
+    if not subject and not doctor:
+        subject = args[:40]
+    lesson_set_meta(int(pack["id"]), user.id, subject, doctor)
+    parts = " — ".join(x for x in (subject, doctor) if x)
+    await _send(message, f"ظبطت #{pack['id']} «{pack['title']}» على: {parts}.")
 
 
 async def cmd_review(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -14203,6 +14357,8 @@ def register(app: Application) -> None:
     app.add_handler(CommandHandler("video", cmd_video))
     app.add_handler(CommandHandler("lesson", cmd_lesson))
     app.add_handler(CommandHandler("review", cmd_review))
+    app.add_handler(CommandHandler("library", cmd_library))
+    app.add_handler(CommandHandler("tag", cmd_tag))
     app.add_handler(CommandHandler("pos", cmd_pos))
     app.add_handler(CommandHandler("exam", cmd_exam))
     app.add_handler(CommandHandler("say", cmd_say))
