@@ -10745,12 +10745,14 @@ async def _deliver_due_reminders(app: Application) -> int:
         except TelegramError as exc:
             fails = _remind_send_fails.get(rid, 0) + 1
             _remind_send_fails[rid] = fails
-            log.warning("reminder %s send failed (%d/%d): %s",
-                        rid, fails, REMIND_MAX_SEND_FAILS, type(exc).__name__)
+            log.warning("reminder %s send failed (%d/%d): %s user=%s detail=%s",
+                        rid, fails, REMIND_MAX_SEND_FAILS, type(exc).__name__,
+                        row["user_id"], str(exc)[:120])
             if fails >= REMIND_MAX_SEND_FAILS:
                 _remind_send_fails.pop(rid, None)
                 mark_reminder_sent(rid)
-                log.warning("reminder %s dropped after %d failed sends", rid, fails)
+                log.warning("reminder %s dropped after %d failed sends user=%s",
+                            rid, fails, row["user_id"])
             continue
         _remind_send_fails.pop(rid, None)
         mark_reminder_sent(rid)
