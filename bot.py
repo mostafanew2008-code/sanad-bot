@@ -2367,9 +2367,15 @@ async def _collect(gen, on_delta, stats: dict | None = None):
     return "".join(parts)
 
 
+# موديل رفض البث بـ400 مرة: بنسيب البث عليه ونروح للنداء العادي على طول،
+# عشان مفيش رد يدفع تمن نداء ميت كل مرة. جسم الخطأ بيتسجل مرة واحدة بس.
+_STREAM_BLOCKED: set[str] = set()
+_STREAM_ERR_LOGGED: set[str] = set()
+
+
 async def _gemini_any(client, settings, model, system, contents, max_tokens,
                       deliberate, on_delta):
-    if on_delta is None:
+    if on_delta is None or model in _STREAM_BLOCKED:
         return await _gemini(client, settings, model, system, contents, max_tokens,
                              deliberate=deliberate)
     stats: dict = {}
@@ -2380,7 +2386,14 @@ async def _gemini_any(client, settings, model, system, contents, max_tokens,
                  stats.get("chunks", 0), stats.get("first_ms", "-"))
     except (LLMError, httpx.HTTPError) as exc:
         # البث نفسه فشل (مثلاً الموديل رفض شكل thinking) — بنرجع للنداء العادي
-        log.warning("gemini/%s stream failed: %s — من غير بث", model, str(exc)[:80])
+        detail = str(exc)
+        if "HTTP 400" in detail:
+            _STREAM_BLOCKED.add(model)
+        if model not in _STREAM_ERR_LOGGED:
+            _STREAM_ERR_LOGGED.add(model)
+            log.warning("gemini/%s stream off, body=%s", model, detail[:400])
+        else:
+            log.warning("gemini/%s stream failed: %s — من غير بث", model, detail[:80])
         return await _gemini(client, settings, model, system, contents, max_tokens,
                              deliberate=deliberate)
     if not text.strip():
