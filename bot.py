@@ -12,6 +12,8 @@ from __future__ import annotations
 import asyncio
 import itertools
 import base64
+import concurrent.futures
+import hmac
 import html
 import hashlib
 import io
@@ -21,6 +23,7 @@ import os
 import random
 import re
 import secrets
+import zlib
 import shutil
 import socket
 import sqlite3
@@ -11300,6 +11303,15 @@ async def post_stop(app: Application) -> None:
 
 
 async def post_init(app: Application) -> None:
+    # شات التطبيق: بنحفظ الـapp والـloop عشان مسار /chat يشتغل جوّه نفس الدورة
+    try:
+        _APP_STATE["app"] = app
+        _APP_STATE["loop"] = asyncio.get_running_loop()
+        await asyncio.to_thread(_app_ensure_table)
+        log.info("SANAD_APP ready secret=%s origins=%d",
+                 bool(_app_secret()), len(_app_origins()))
+    except Exception as exc:  # noqa: BLE001
+        log.warning("SANAD_APP init_skip %s", type(exc).__name__)
 
     try:
         await asyncio.to_thread(restore_reminders)
@@ -16498,6 +16510,219 @@ def _intent_probe(questions: list[str]) -> tuple[int, bytes]:
     return 200, "\n".join(rows).encode("utf-8")
 
 
+# ---------------------------------------------------------------- شات التطبيق
+# نقطة واحدة للتطبيق على الويب: POST /chat بمفتاح مشترك، والهوية جهاز أو إيميل.
+# بتمرق على نفس _answer بتاع تيليجرام: نفس التعليمات والذاكرة والحدود والحمايات.
+
+_APP_STATE: dict = {"app": None, "loop": None}
+_APP_RL: dict[str, list[float]] = {}
+_APP_RL_LOCK = threading.Lock()
+_APP_TABLE_READY = False
+APP_UID_BASE = 5_000_000_000_000
+APP_DEV_PER_MIN = int(os.getenv("SANAD_APP_DEV_PER_MIN", "40") or 40)
+APP_DEV_PER_DAY = int(os.getenv("SANAD_APP_DEV_PER_DAY", "800") or 800)
+APP_IP_PER_MIN = int(os.getenv("SANAD_APP_IP_PER_MIN", "120") or 120)
+
+
+def _app_secret() -> str:
+    return os.getenv("SANAD_CHAT_SECRET", "").strip()
+
+
+def _app_origins() -> tuple[str, ...]:
+    raw = os.getenv("SANAD_APP_ORIGINS",
+                    "https://sanad-ai.web.app,https://sanad-ai.firebaseapp.com")
+    return tuple(o.strip().rstrip("/") for o in raw.split(",") if o.strip())
+
+
+def _app_rl_ok(bucket: str, cap: int, window: float) -> bool:
+    """عدّاد بسيط في الذاكرة: حد في الدقيقة وحد في اليوم لكل جهاز، وحد للـIP."""
+    now = time.time()
+    with _APP_RL_LOCK:
+        hits = [t for t in _APP_RL.get(bucket, ()) if now - t < window]
+        if len(hits) >= cap:
+            _APP_RL[bucket] = hits
+            return False
+        hits.append(now)
+        _APP_RL[bucket] = hits
+        if len(_APP_RL) > 4000:
+            for key in [k for k, v in _APP_RL.items() if not v or now - v[-1] > 3600]:
+                _APP_RL.pop(key, None)
+        return True
+
+
+def _app_ensure_table() -> None:
+    global _APP_TABLE_READY
+    if _APP_TABLE_READY:
+        return
+    with _lock:
+        _db().execute(
+            "CREATE TABLE IF NOT EXISTS sanad_app_devices ("
+            " k TEXT PRIMARY KEY, user_id INTEGER NOT NULL,"
+            " created_at TEXT, last_seen TEXT)")
+        _db().commit()
+    _APP_TABLE_READY = True
+
+
+def _app_uid(device: str, email: str | None) -> int:
+    """هوية ثابتة: الجهاز الأول، والإيميل بعد ما يسجّل دخول — والحساب بيورث ذاكرة الجهاز."""
+    device = (device or "").strip()[:120]
+    email = (email or "").strip().casefold()[:160]
+    if not device and not email:
+        raise ValueError("no_identity")
+    _app_ensure_table()
+    with _lock:
+        db = _db()
+        if email:
+            row = db.execute("SELECT user_id FROM sanad_app_devices WHERE k = ?",
+                             ("email:" + email,)).fetchone()
+            if row:
+                db.execute("UPDATE sanad_app_devices SET last_seen = ? WHERE k = ?",
+                           (now_iso(), "email:" + email))
+                db.commit()
+                return int(row["user_id"])
+        row = db.execute("SELECT user_id FROM sanad_app_devices WHERE k = ?",
+                         ("dev:" + device,)).fetchone() if device else None
+        if row:
+            uid = int(row["user_id"])
+        else:
+            seed = ("email:" + email) if (email and not device) else ("dev:" + device)
+            uid = APP_UID_BASE + (zlib.crc32(seed.encode("utf-8")) % 1_000_000_000)
+        stamp = now_iso()
+        if device:
+            db.execute("INSERT OR IGNORE INTO sanad_app_devices(k, user_id, created_at, last_seen)"
+                       " VALUES (?,?,?,?)", ("dev:" + device, uid, stamp, stamp))
+        if email:
+            db.execute("INSERT OR IGNORE INTO sanad_app_devices(k, user_id, created_at, last_seen)"
+                       " VALUES (?,?,?,?)", ("email:" + email, uid, stamp, stamp))
+        db.commit()
+    return uid
+
+
+class _AppBot:
+    """بديل بوت تيليجرام: بيبلع أفعال الواجهة (كتابة/ستيكر) بدل ما تروح لتيليجرام."""
+
+    async def send_chat_action(self, **kwargs):
+        return True
+
+    async def send_sticker(self, **kwargs):
+        return None
+
+
+class _AppChat:
+    def __init__(self, uid: int):
+        self.id = uid
+        self.type = "private"
+
+
+class _AppSent:
+    def __init__(self, text: str):
+        self.text = text
+        self.message_id = None
+
+    async def edit_text(self, text, **kwargs):
+        self.text = text
+        return self
+
+
+class _AppMessage:
+    def __init__(self, uid: int):
+        self.chat_id = uid
+        self.chat = _AppChat(uid)
+        self.texts: list[str] = []
+        self.date = datetime.now(timezone.utc)
+
+    async def reply_text(self, text, **kwargs):
+        self.texts.append(str(text))
+        return _AppSent(str(text))
+
+    async def answer(self, text, **kwargs):
+        return await self.reply_text(text, **kwargs)
+
+
+class _AppUser:
+    def __init__(self, uid: int, name: str = ""):
+        self.id = uid
+        self.username = None
+        self.first_name = name
+        self.is_bot = False
+
+
+class _AppUpdate:
+    def __init__(self, user: _AppUser, message: _AppMessage):
+        self.update_id = 0
+        self.effective_user = user
+        self.effective_message = message
+        self.message = message
+        self.effective_chat = message.chat
+
+
+class _AppContext:
+    def __init__(self, app, uid: int):
+        self.application = app
+        self.bot = _AppBot()
+        self.user_data: dict = {}
+        self.chat_data: dict = {}
+        self.bot_data = app.bot_data
+
+
+def _app_name(uid: int) -> str:
+    try:
+        with _lock:
+            row = _db().execute("SELECT first_name FROM users WHERE user_id = ?",
+                                (uid,)).fetchone()
+        return (row["first_name"] or "") if row else ""
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+async def _app_chat(device: str, text: str, email: str | None, lang: str = "ar") -> dict:
+    """رسالة واحدة من التطبيق: نفس محرك سند، ورد واحد JSON."""
+    started = time.monotonic()
+    app = _APP_STATE.get("app")
+    if app is None:
+        raise RuntimeError("app_not_ready")
+    settings = app.bot_data.get("settings") or load()
+    uid = await asyncio.to_thread(_app_uid, device, email)
+    name = await asyncio.to_thread(_app_name, uid)
+    try:
+        await asyncio.to_thread(touch_user, uid, None, name)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("SANAD_APP touch_user failed: %s", type(exc).__name__)
+    user = _AppUser(uid, name)
+    message = _AppMessage(uid)
+    update = _AppUpdate(user, message)
+    context = _AppContext(app, uid)
+
+    reply = ""
+    tool_line = None
+    if daily_tools is not None:
+        try:
+            tool_line = daily_tools.handle(text)
+        except Exception:  # noqa: BLE001
+            tool_line = None
+    if tool_line:
+        reply = str(tool_line)
+        log.info("SANAD_APP tool uid=%s chars=%d", uid_tag(uid), len(reply))
+    else:
+        quick = _quick_plain(text)
+        if quick:
+            reply = str(quick)
+            log.info("SANAD_APP quick uid=%s chars=%d", uid_tag(uid), len(reply))
+        else:
+            deep = _deep_question(text)
+            await _answer(
+                update, context,
+                chat_system(user_name=name or None, mode=get_persona(uid),
+                            extra=persona_style(uid)),
+                text, max_tokens=1800 if deep else 340, deliberate=deep,
+                model_profile=chat_profile(text, deep))
+            reply = message.texts[-1] if message.texts else ""
+    reply = (reply or "").strip()
+    ms = int((time.monotonic() - started) * 1000)
+    log.info("SANAD_APP reply uid=%s ms=%s chars=%d", uid_tag(uid), ms, len(reply))
+    return {"reply": reply, "ms": ms, "engine": "sand"}
+
+
 class _HealthHandler(BaseHTTPRequestHandler):
     def _exam_reply(self, status: int, note: str, body: bytes) -> None:
         self.send_response(status)
@@ -16508,8 +16733,111 @@ class _HealthHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def _app_cors(self) -> None:
+        origin = (self.headers.get("Origin") or "").rstrip("/")
+        allowed = _app_origins()
+        self.send_header("Access-Control-Allow-Origin",
+                         origin if origin in allowed else (allowed[0] if allowed else "*"))
+        self.send_header("Vary", "Origin")
+        self.send_header("Access-Control-Allow-Headers",
+                         "Content-Type, X-Sanad-Key, X-Sanad-Device")
+        self.send_header("Access-Control-Allow-Methods", "POST, OPTIONS")
+        self.send_header("Access-Control-Max-Age", "600")
+
+    def _app_json(self, status: int, obj: dict) -> None:
+        body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self._app_cors()
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_OPTIONS(self) -> None:  # noqa: N802
+        self.send_response(204)
+        self._app_cors()
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def _app_chat_post(self) -> None:
+        """POST /chat — التطبيق بيبعت رسالة، وسند بيرد من نفس المحرك."""
+        secret = _app_secret()
+        if not secret:
+            self._app_json(503, {"error": "chat_off"})
+            return
+        key = (self.headers.get("X-Sanad-Key") or "").strip()
+        if not hmac.compare_digest(key, secret):
+            log.info("SANAD_APP auth_fail")
+            self._app_json(403, {"error": "bad_key"})
+            return
+        ip = ((self.headers.get("X-Forwarded-For") or "").split(",")[0].strip()
+              or (self.client_address[0] if self.client_address else "") or "?")
+        if not _app_rl_ok("ip:" + ip, APP_IP_PER_MIN, 60.0):
+            log.info("SANAD_APP rl bucket=ip")
+            self._app_json(429, {"error": "slow_down"})
+            return
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            length = 0
+        if length > 40000:
+            self._app_json(413, {"error": "too_big"})
+            return
+        raw = self.rfile.read(max(0, min(length, 40000))) if length else b"{}"
+        try:
+            data = json.loads(raw.decode("utf-8", "replace") or "{}")
+        except Exception:  # noqa: BLE001
+            self._app_json(400, {"error": "bad_json"})
+            return
+        if not isinstance(data, dict):
+            self._app_json(400, {"error": "bad_json"})
+            return
+        text = str(data.get("text") or "").strip()[:4000]
+        device = str(data.get("device") or "").strip()[:120]
+        email = (str(data.get("email") or "").strip()[:160] or None)
+        lang = "en" if str(data.get("lang") or "").lower().startswith("en") else "ar"
+        if not text:
+            self._app_json(400, {"error": "empty"})
+            return
+        if not device and not email:
+            self._app_json(400, {"error": "no_identity"})
+            return
+        who = "dev:" + (device or (email or ""))
+        if not _app_rl_ok(who + ":m", APP_DEV_PER_MIN, 60.0):
+            log.info("SANAD_APP rl bucket=device_min")
+            self._app_json(429, {"error": "slow_down"})
+            return
+        if not _app_rl_ok(who + ":d", APP_DEV_PER_DAY, 86400.0):
+            log.info("SANAD_APP rl bucket=device_day")
+            self._app_json(429, {"error": "daily"})
+            return
+        loop = _APP_STATE.get("loop")
+        if loop is None or not loop.is_running():
+            self._app_json(503, {"error": "starting"})
+            return
+        fut = asyncio.run_coroutine_threadsafe(_app_chat(device, text, email, lang), loop)
+        try:
+            result = fut.result(timeout=90)
+        except concurrent.futures.TimeoutError:
+            fut.cancel()
+            log.warning("SANAD_APP timeout")
+            self._app_json(504, {"error": "timeout"})
+            return
+        except Exception as exc:  # noqa: BLE001
+            log.warning("SANAD_APP failed %s", type(exc).__name__)
+            self._app_json(500, {"error": "failed"})
+            return
+        if not (result or {}).get("reply"):
+            self._app_json(502, {"error": "no_reply"})
+            return
+        self._app_json(200, result)
+
     def do_POST(self) -> None:  # noqa: N802
         path, _, _query = self.path.partition("?")
+        if path.rstrip("/") == "/chat":
+            self._app_chat_post()
+            return
         if not path.startswith("/e/"):
             self._exam_reply(404, "not found", b"<h1>404</h1>")
             return
