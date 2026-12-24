@@ -4809,7 +4809,7 @@ async def _answer(update: Update, context: ContextTypes.DEFAULT_TYPE, system: st
                   max_tokens: int = 400, remember: str | None = None,
                   suffix: str = "", mode: str = "chat", deliberate: bool = False,
                   model_profile: str = "auto", latin_ok: bool = False,
-                  keep_lists: bool = False) -> str | None:
+                  keep_lists: bool = False, persist: bool = True) -> str | None:
     """القلب المشترك: يبعت للموديل، يحفظ في الذاكرة، ويرد على المستخدم."""
     settings = _settings(context)
     message = update.effective_message
@@ -5064,12 +5064,12 @@ async def _answer(update: Update, context: ContextTypes.DEFAULT_TYPE, system: st
     if typing_task is not None and not typing_task.done():
         typing_task.cancel()
     # حفظ الذاكرة بعد ما الرد خرج — مش على الطريق الحرج
-    if mode == "chat":
+    if mode == "chat" and persist:
         try:
             await asyncio.to_thread(mem_remember, user.id, prompt, body)
         except Exception as exc:  # noqa: BLE001
             log.warning("mem_remember failed: %s", type(exc).__name__)
-    if not attachments:
+    if not attachments and persist:
         try:
             await asyncio.to_thread(add_message, user.id, "user", remember or prompt)
             await asyncio.to_thread(add_message, user.id, "model", reply.text)
@@ -16528,6 +16528,19 @@ def _app_secret() -> str:
     return os.getenv("SANAD_CHAT_SECRET", "").strip()
 
 
+_APP_ORIGIN_RE = re.compile(r"^https://mostaf3m--[a-z0-9-]+\.web\.app$", re.I)
+
+
+def _app_origin_ok(origin: str) -> bool:
+    """أصل المتصفح: التطبيق أو أي معاينة من مشروعه. أي حد تاني محتاج توكن."""
+    origin = (origin or "").strip().rstrip("/")
+    if not origin:
+        return False
+    if origin in _app_origins():
+        return True
+    return bool(_APP_ORIGIN_RE.match(origin))
+
+
 def _app_origins() -> tuple[str, ...]:
     raw = os.getenv("SANAD_APP_ORIGINS",
                     "https://sanad-ai.web.app,https://sanad-ai.firebaseapp.com")
@@ -16725,7 +16738,7 @@ def _app_name(uid: int) -> str:
 
 
 async def _app_chat(device: str, text: str, email: str | None, lang: str = "ar",
-                     fb_uid: str | None = None) -> dict:
+                     fb_uid: str | None = None, brief: bool = False) -> dict:
     """رسالة واحدة من التطبيق: نفس محرك سند، ورد واحد JSON."""
     started = time.monotonic()
     app = _APP_STATE.get("app")
@@ -16767,10 +16780,21 @@ async def _app_chat(device: str, text: str, email: str | None, lang: str = "ar",
                 # واجهة إنجليزي: الرد إنجليزي، وممنوع يقلب عربي في نص الكلام
                 system += ("\n\nThe app interface is in English. Answer in English only,"
                            " in the same warm short style.")
+            if brief:
+                # المرحلة السريعة في التطبيق: سطر واحد بس، ومفيش تسجيل في الذاكرة
+                # عشان الرد الكامل اللي بعدها هو اللي يتحفظ، مش السطر المختصر.
+                deep = False
+                system += ("\n\nرد في سطر واحد قصير بس: الجواب المباشر، من غير مقدمة"
+                           " ولا تفاصيل ولا أي إضافة."
+                           if not english else
+                           "\n\nReply with ONE short sentence only: the direct answer,"
+                           " no preamble, no extra detail.")
             await _answer(
                 update, context, system,
-                text, max_tokens=1800 if deep else 340, deliberate=deep,
-                model_profile=chat_profile(text, deep), latin_ok=english)
+                text, max_tokens=(90 if brief else (1800 if deep else 340)),
+                deliberate=deep,
+                model_profile=chat_profile(text, deep), latin_ok=english,
+                persist=not brief)
             reply = message.texts[-1] if message.texts else ""
     reply = (reply or "").strip()
     ms = int((time.monotonic() - started) * 1000)
@@ -16788,14 +16812,17 @@ class _HealthHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def _app_cors(self) -> None:
-        origin = (self.headers.get("Origin") or "").rstrip("/")
-        allowed = _app_origins()
-        self.send_header("Access-Control-Allow-Origin",
-                         origin if origin in allowed else (allowed[0] if allowed else "*"))
+    def _app_cors(self, echo: bool = True) -> None:
+        """بنرجّع نفس الأصل اللي طلبه المتصفح لو مسموح، مش أصل واحد ثابت.
+
+        كده المعاينات (mostaf3m--*.web.app) شغالة من غير ما نوسّع القايمة لكل الدنيا.
+        """
+        origin = (self.headers.get("Origin") or "").strip().rstrip("/")
+        if echo and origin and _app_origin_ok(origin):
+            self.send_header("Access-Control-Allow-Origin", origin)
         self.send_header("Vary", "Origin")
         self.send_header("Access-Control-Allow-Headers",
-                         "Content-Type, X-Sanad-Key, X-Sanad-Device")
+                         "Content-Type, X-Sanad-Key, X-Sanad-Device, Authorization")
         self.send_header("Access-Control-Allow-Methods", "POST, OPTIONS")
         self.send_header("Access-Control-Max-Age", "600")
 
@@ -16836,6 +16863,12 @@ class _HealthHandler(BaseHTTPRequestHandler):
                 log.info("SANAD_APP auth_fail bucket=key")
                 self._app_json(403, {"error": "bad_key"})
                 return
+        origin = (self.headers.get("Origin") or "").strip().rstrip("/")
+        if origin and token_user is None and not _app_origin_ok(origin):
+            # مفتاح مشترك من أصل مش معروف: مرفوض. التوكن هو اللي يفتح من أي أصل.
+            log.info("SANAD_APP auth_fail bucket=origin")
+            self._app_json(403, {"error": "bad_origin"})
+            return
         ip = ((self.headers.get("X-Forwarded-For") or "").split(",")[0].strip()
               or (self.client_address[0] if self.client_address else "") or "?")
         if not _app_rl_ok("ip:" + ip, APP_IP_PER_MIN, 60.0):
@@ -16862,6 +16895,7 @@ class _HealthHandler(BaseHTTPRequestHandler):
         device = str(data.get("device") or "").strip()[:120]
         email = (str(data.get("email") or "").strip()[:160] or None)
         lang = "en" if str(data.get("lang") or "").lower().startswith("en") else "ar"
+        brief = bool(data.get("brief"))
         if not text:
             self._app_json(400, {"error": "empty"})
             return
@@ -16886,7 +16920,7 @@ class _HealthHandler(BaseHTTPRequestHandler):
             self._app_json(503, {"error": "starting"})
             return
         fut = asyncio.run_coroutine_threadsafe(
-            _app_chat(device, text, email, lang, fb_uid), loop)
+            _app_chat(device, text, email, lang, fb_uid, brief), loop)
         try:
             result = fut.result(timeout=90)
         except concurrent.futures.TimeoutError:

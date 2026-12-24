@@ -90,6 +90,7 @@ print(f"الحدود: {bot.APP_DEV_PER_MIN}/دقيقة و{bot.APP_DEV_PER_DAY}/�
 # ---------------------------------------------------------------- 3) المحرك والذاكرة
 SEEN: list[tuple[list, str]] = []
 SYS: list[str] = []
+MAXTOK: list[int] = []
 
 
 class _Reply:
@@ -100,6 +101,7 @@ class _Reply:
 async def fake_chat(settings, system, convo, prompt, **kwargs):
     SEEN.append((list(convo or []), prompt))
     SYS.append(str(system or ""))
+    MAXTOK.append(int(kwargs.get("max_tokens") or 0))
     if len(SEEN) == 1:
         return _Reply("تمام يا مصطفى، سجلت إن عندك امتحان فيزياء بكرة.")
     return _Reply("فاكر طبعًا: امتحان الفيزياء بكرة.")
@@ -136,6 +138,24 @@ async def run_engine() -> None:
 
     await bot._app_chat("dev-en", "hello there", None, "en")
     assert "Answer in English only" in SYS[-1], "مسار إنجليزي من غير تعليمات إنجليزي"
+    def msg_count(uid: int) -> int:
+        with bot._lock:
+            row = bot._db().execute("SELECT count(*) AS n FROM messages WHERE user_id = ?",
+                                    (uid,)).fetchone()
+        return int(row["n"])
+
+    uid_brief = bot._app_uid("dev-brief", None)
+    n0 = msg_count(uid_brief)
+    await bot._app_chat("dev-brief", "لخصلي الحرب العالمية التانية في كلمتين", None, "ar",
+                        None, True)
+    assert "سطر واحد قصير" in SYS[-1], "المرحلة السريعة من غير تعليمات سطر واحد"
+    assert MAXTOK[-1] <= 90, f"سقف التوكنز في السريع كبير: {MAXTOK[-1]}"
+    assert msg_count(uid_brief) == n0, "السطر السريع اتسجل في الذاكرة"
+    await bot._app_chat("dev-brief", "لخصلي الحرب العالمية التانية في كلمتين", None, "ar")
+    assert "سطر واحد قصير" not in SYS[-1], "الرد الكامل أخد تعليمات السريع"
+    assert msg_count(uid_brief) > n0, "الرد الكامل ما اتسجلش في الذاكرة"
+    print("السريع: سطر واحد وسقف 90 توكن ومن غير تسجيل، والكامل بيتسجل (PASS)")
+
     before = len(SYS)
     await bot._app_chat("dev-ar", "اشرحلي يعني إيه صبر في سطرين", None, "ar")
     assert len(SYS) == before + 1, "الرسالة العربي ما وصلتش للموديل"
@@ -225,13 +245,30 @@ code, payload = post({"device": "dev-a", "text": "إزيك"})
 assert code == 503 and payload["error"] == "chat_off", (code, payload)
 os.environ["SANAD_CHAT_SECRET"] = saved
 
-req = urllib.request.Request(BASE + "/chat", method="OPTIONS")
-req.add_header("Origin", "https://sanad-ai.web.app")
-req.add_header("Access-Control-Request-Headers", "x-sanad-key,content-type")
-with urllib.request.urlopen(req, timeout=10) as resp:
-    assert resp.status == 204, resp.status
-    assert resp.headers.get("Access-Control-Allow-Origin") == "https://sanad-ai.web.app"
-    assert "x-sanad-key" in (resp.headers.get("Access-Control-Allow-Headers") or "").lower()
+def preflight(origin: str) -> dict:
+    req = urllib.request.Request(BASE + "/chat", method="OPTIONS")
+    req.add_header("Origin", origin)
+    req.add_header("Access-Control-Request-Headers", "authorization,content-type")
+    with urllib.request.urlopen(req, timeout=10) as resp:
+        assert resp.status == 204, resp.status
+        return dict(resp.headers)
+
+
+h = preflight("https://sanad-ai.web.app")
+assert h.get("Access-Control-Allow-Origin") == "https://sanad-ai.web.app", h
+assert "authorization" in (h.get("Access-Control-Allow-Headers") or "").lower(), h
+assert "x-sanad-key" in (h.get("Access-Control-Allow-Headers") or "").lower(), h
+assert "origin" in (h.get("Vary") or "").lower(), h
+hp = preflight("https://mostaf3m--preview-abc123.web.app")
+assert hp.get("Access-Control-Allow-Origin") == "https://mostaf3m--preview-abc123.web.app", hp
+he = preflight("https://evil.example")
+assert not he.get("Access-Control-Allow-Origin"), he
+print("CORS: الأصل بيترجع زي ما هو، المعاينة مسموحة، والغريب مرفوض (PASS)")
+
+bot._APP_RL.clear()
+code, payload = post({"device": "dev-a", "text": "إزيك"}, origin="https://evil.example")
+assert code == 403 and payload["error"] == "bad_origin", (code, payload)
+bot._APP_RL.clear()
 print("HTTP: 200 للمفتاح الصح، 403 للغلط، 400 للناقص، 429 للحد، 503 من غير مفتاح، CORS تمام (PASS)")
 
 # مسار التطبيق ما بيسيبش أثر في مسار الفحص القديم
