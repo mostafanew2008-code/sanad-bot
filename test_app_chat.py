@@ -256,6 +256,30 @@ code, payload = post({"device": "dev-a", "text": "إزيك"})
 assert code == 429 and payload["error"] == "slow_down", (code, payload)
 bot._APP_RL.clear()
 
+# الراوت الإداري للذاكرة: مفتاح مطلوب، ومن غير قاعدة بيانات بيرجع no_store
+def admin(body: dict, key: str | None = "test-secret-123") -> tuple[int, dict]:
+    req = urllib.request.Request(BASE + "/admin/mem", data=json.dumps(body).encode(),
+                                 method="POST")
+    req.add_header("Content-Type", "application/json")
+    if key:
+        req.add_header("X-Sanad-Key", key)
+    try:
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            return resp.status, json.loads(resp.read().decode())
+    except urllib.error.HTTPError as exc:
+        return exc.code, json.loads(exc.read().decode() or "{}")
+
+
+code, payload = admin({"uid": 123}, key="wrong")
+assert code == 403 and payload["error"] == "bad_key", (code, payload)
+code, payload = admin({"uid": 123})
+assert code == 200 and payload.get("error") == "no_store", (code, payload)
+code, payload = admin({"uid": "x"})
+assert code == 400 and payload["error"] == "bad_uid", (code, payload)
+code, payload = admin({"uids": 1})
+assert code == 200 and payload.get("uids") == [], (code, payload)
+print("الراوت الإداري: مفتاح مطلوب، وشكل الرد صح (PASS)")
+
 saved = os.environ.pop("SANAD_CHAT_SECRET")
 code, payload = post({"device": "dev-a", "text": "إزيك"})
 assert code == 503 and payload["error"] == "chat_off", (code, payload)

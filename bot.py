@@ -3790,8 +3790,20 @@ MD_CHARS = re.compile(r"(\*+|__|`|^#+\s*|^>\s*)", re.MULTILINE)
 
 # ادعاء الحفظ: الجمل دي بتطلع من الموديل وهو لسه ما حفظش حاجة فعلًا
 _SAVE_CLAIM = re.compile(
-    r"(حفظت|هحفظ|هفتكر|هفتكرها|هفتكرهم|فاكرها ليك|سجلتها في ذاكرتي|خزنتها|حفظتها|"
-    r"سجلت(?:ها)? في الذاكرة|هفضل فاكرها|هيبقى فاكرها)", re.IGNORECASE)
+    r"(حفظت|هحفظ|هفتكر|هفتكرها|هفتكرهم|فاكرها ليك|فاكرها|سجلتها في ذاكرتي|خزنتها|حفظتها|"
+    r"سجلت(?:ها)? في الذاكرة|هفضل فاكر|هيبقى فاكر|في ذاكرتي|في الذاكرة|"
+    r"محفوظة|محفوظ عندي|متسجل(?:ة)?|مسجل(?:ة)? عندي)", re.IGNORECASE)
+
+# نفي الحفظ مش ادعاء: «مش محفوظة» و«مش باحفظ» كلام صح
+_SAVE_NEGATION = re.compile(
+    r"(مش|مبت|غير|ما)\s*\S{0,8}(محفوظ|فاكر|باحفظ|بتتحفظ|هحفظ|هفتكر)|"
+    r"(مش باحفظ|مش هحفظ|معرفش أحفظ)", re.IGNORECASE)
+
+
+def _is_save_claim(piece: str) -> bool:
+    if not piece or not _SAVE_CLAIM.search(piece):
+        return False
+    return not _SAVE_NEGATION.search(piece)
 
 HONEST_MEMORY_LINE = ("مش باحفظ الحاجات دي في ذاكرتي لسه. اللي بافتكره حاليًا اسمك ومدينتك"
                       " وحاجات زي كده. لو عايز حاجة تتسجل، اكتب: «احفظ ملاحظة …».")
@@ -3806,12 +3818,14 @@ def _strip_save_claims(body: str, saved_now: bool) -> tuple[str, bool]:
     kept: list[str] = []
     for line in body.splitlines():
         pieces = re.split(r"(?<=[.!؟])\s+", line)
-        keep = [p for p in pieces if p.strip() and not _SAVE_CLAIM.search(p)]
+        keep = [p for p in pieces if p.strip() and not _is_save_claim(p)]
         if keep:
             kept.append(" ".join(keep).strip())
     out = "\n".join(x for x in kept if x.strip()).strip()
-    if not out:
+    if not out or _is_save_claim(body.strip()):
         return HONEST_MEMORY_LINE, True
+    if out == body.strip():
+        return body, False
     return out, True
 
 
@@ -16781,6 +16795,81 @@ def _app_uid(device: str, email: str | None, fb_uid: str | None = None) -> int:
     return uid
 
 
+def _admin_mem_read(uid: int) -> dict:
+    """حقول الذاكرة لمستخدم واحد — قراءة بس، من غير أي محتوى رسايل."""
+    store = _mem()
+    if store is None:
+        return {"error": "no_store"}
+    out: dict = {"uid": uid}
+    try:
+        data = store.load(uid)
+        out["turns"] = len(data.get("turns") or [])
+        out["profile"] = (data.get("profile") or "")[:2000]
+    except Exception as exc:  # noqa: BLE001
+        out["error"] = "load:" + type(exc).__name__
+    try:
+        out["facts"] = [[k, v] for k, v in store.facts(uid)]
+    except Exception as exc:  # noqa: BLE001
+        out["error"] = (out.get("error") or "") + " facts:" + type(exc).__name__
+    return out
+
+
+def _admin_mem_uids() -> list[dict]:
+    store = _mem()
+    if store is None:
+        return []
+    rows: list[dict] = []
+    try:
+        with store._connect() as conn:  # noqa: SLF001
+            with conn.cursor() as cur:
+                cur.execute("SELECT user_id, count(*) FROM sanad_facts"
+                            " GROUP BY user_id ORDER BY count(*) DESC LIMIT 200")
+                for uid, n in cur.fetchall():
+                    rows.append({"uid": int(uid), "facts": int(n)})
+    except Exception as exc:  # noqa: BLE001
+        log.warning("SANAD_ADMIN uids failed %s", type(exc).__name__)
+    return rows
+
+
+def _admin_mem_drop(uid: int, facts: list | None, profile_contains: str | None) -> dict:
+    """بيمسح حقائق محددة أو سطر بروفايل فيه نص معين. مفيش مسح كلي."""
+    store = _mem()
+    if store is None:
+        return {"error": "no_store"}
+    dropped: list = []
+    if facts:
+        for pair in facts:
+            try:
+                kind, value = str(pair[0]), str(pair[1])
+            except Exception:  # noqa: BLE001
+                continue
+            try:
+                with store._connect() as conn:  # noqa: SLF001
+                    with conn.cursor() as cur:
+                        cur.execute("DELETE FROM sanad_facts WHERE user_id=%s AND kind=%s"
+                                    " AND value=%s", (int(uid), kind, value))
+                        n = cur.rowcount
+                    conn.commit()
+                if n:
+                    dropped.append([kind, value])
+            except Exception as exc:  # noqa: BLE001
+                log.warning("SANAD_ADMIN drop_fact failed %s", type(exc).__name__)
+    if profile_contains:
+        needle = str(profile_contains).strip()
+        try:
+            data = store.load(uid)
+            profile = data.get("profile") or ""
+            kept = [ln for ln in profile.splitlines() if needle not in ln]
+            if len(kept) != len(profile.splitlines()):
+                store.save(uid, "\n".join(kept), data.get("turns") or [])
+                dropped.append(["profile", needle])
+        except Exception as exc:  # noqa: BLE001
+            log.warning("SANAD_ADMIN drop_profile failed %s", type(exc).__name__)
+    log.info("SANAD_ADMIN mem_drop uid=%s facts=%d profile=%s", uid, len(facts or []),
+             bool(profile_contains))
+    return {"uid": uid, "dropped": dropped}
+
+
 class _AppBot:
     """بديل بوت تيليجرام: بيبلع أفعال الواجهة (كتابة/ستيكر) بدل ما تروح لتيليجرام."""
 
@@ -17058,10 +17147,54 @@ class _HealthHandler(BaseHTTPRequestHandler):
             return
         self._app_json(200, result)
 
+    def _admin_mem_post(self) -> None:
+        """قراءة/تنظيف ذاكرة مستخدم — بنفس المفتاح المشترك، ومحدش غيرنا بيعرفه."""
+        secret = _app_secret()
+        if not secret:
+            self._app_json(503, {"error": "chat_off"})
+            return
+        key = (self.headers.get("X-Sanad-Key") or "").strip()
+        if not hmac.compare_digest(key, secret):
+            log.info("SANAD_ADMIN auth_fail")
+            self._app_json(403, {"error": "bad_key"})
+            return
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            length = 0
+        raw = self.rfile.read(max(0, min(length, 40000))) if length else b"{}"
+        try:
+            data = json.loads(raw.decode("utf-8", "replace") or "{}")
+        except Exception:  # noqa: BLE001
+            self._app_json(400, {"error": "bad_json"})
+            return
+        if not isinstance(data, dict):
+            self._app_json(400, {"error": "bad_json"})
+            return
+        if data.get("uids"):
+            self._app_json(200, {"uids": _admin_mem_uids()})
+            return
+        try:
+            uid = int(data.get("uid") or 0)
+        except (TypeError, ValueError):
+            self._app_json(400, {"error": "bad_uid"})
+            return
+        if not uid:
+            self._app_json(400, {"error": "bad_uid"})
+            return
+        if data.get("drop_facts") or data.get("drop_profile_contains"):
+            self._app_json(200, _admin_mem_drop(uid, data.get("drop_facts"),
+                                                data.get("drop_profile_contains")))
+            return
+        self._app_json(200, _admin_mem_read(uid))
+
     def do_POST(self) -> None:  # noqa: N802
         path, _, _query = self.path.partition("?")
         if path.rstrip("/") == "/chat":
             self._app_chat_post()
+            return
+        if path.rstrip("/") == "/admin/mem":
+            self._admin_mem_post()
             return
         if not path.startswith("/e/"):
             self._exam_reply(404, "not found", b"<h1>404</h1>")
