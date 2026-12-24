@@ -151,4 +151,10 @@ assert sent["generationConfig"]["maxOutputTokens"] == 340, sent
 assert sent["generationConfig"].get("thinkingConfig") == {"thinkingBudget": 0}, sent
 print("الطلب: سقف الرد 340 وthinkingBudget=0 زي ما الإعدادات بتقول (PASS)")
 
+# ------------------------------------------------------------------ 5) سؤال الهوية له رد كامل
+CHAT = bot.chat_system(user_name=None, mode=None, extra="")
+assert "إنت مين" in CHAT and "أنا سند، مساعدك على تيليجرام" in CHAT, "سؤال الهوية مش متغطي برد كامل"
+assert "صاحب البوت عملي" in CHAT, "رد «مين عملك» اتشال"
+print("البرومبت: «إنت مين» له رد كامل، و«مين عملك» زي ما هو (PASS)")
+
 print("كل اختبارات أرقام الموديل عدّت")
