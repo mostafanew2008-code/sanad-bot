@@ -16548,17 +16548,35 @@ def _app_origins() -> tuple[str, ...]:
 
 
 APP_FB_PROJECT = os.getenv("SANAD_FB_PROJECT", "mostaf3m-45190").strip()
+# مفتاح الويب بتاع مشروع التطبيق نفسه — منشور في صفحته أصلاً، وبيه جوجل بتتحقق
+# من التوكن. لو حبيت تغيّره: SANAD_FB_API_KEY.
+APP_FB_API_KEY = os.getenv("SANAD_FB_API_KEY",
+                           "AIzaSyBa0r_4nOrCuXDOwkz47N7zfiGt3in7RWs").strip()
 _APP_TOK_CACHE: dict[str, tuple[dict, float]] = {}
 _APP_TOK_LOCK = threading.Lock()
 
 
+def _app_jwt_claims(token: str) -> dict:
+    """قراءة حمولة التوكن من غير تحقق — للقراءة بس، والتحقق عند جوجل بعدها."""
+    try:
+        part = token.split(".")[1]
+        part += "=" * (-len(part) % 4)
+        data = base64.urlsafe_b64decode(part.encode("ascii"))
+        claims = json.loads(data.decode("utf-8"))
+        return claims if isinstance(claims, dict) else {}
+    except Exception:  # noqa: BLE001
+        return {}
+
+
 def _app_verify_token(token: str) -> dict | None:
-    """توكن Firebase من التطبيق: جوجل هي اللي بتتحقق من التوقيع، وإحنا بنقارن المشروع.
+    """توكن Firebase: المشروع والصلاحية بنقارنهم هنا، والتوقيع جوجل هي اللي بتتحقق منه
+    عن طريق Identity Toolkit بمفتاح المشروع. مفيش أي تخطي للتحقق.
 
     الكاش بالمفتاح نفسه لحد انتهاء صلاحيته، عشان مش كل رسالة تروح لجوجل.
     """
     token = (token or "").strip()
     if not token or len(token) > 4096:
+        log.warning("SANAD_APP token_reject reason=shape")
         return None
     cache_key = hashlib.sha256(token.encode("utf-8")).hexdigest()[:32]
     now = time.time()
@@ -16566,32 +16584,58 @@ def _app_verify_token(token: str) -> dict | None:
         hit = _APP_TOK_CACHE.get(cache_key)
         if hit and hit[1] > now + 30:
             return hit[0]
+    claims = _app_jwt_claims(token)
+    aud = str(claims.get("aud") or "")
+    iss = str(claims.get("iss") or "")
     try:
-        resp = httpx.get("https://oauth2.googleapis.com/tokeninfo",
-                         params={"id_token": token}, timeout=8.0)
-        if resp.status_code != 200:
-            return None
-        info = resp.json()
-    except Exception:  # noqa: BLE001
-        return None
-    try:
-        exp = float(info.get("exp") or 0)
+        exp = float(claims.get("exp") or 0)
     except (TypeError, ValueError):
-        return None
-    if exp <= now:
-        return None
-    aud = str(info.get("aud") or "")
+        exp = 0.0
     if APP_FB_PROJECT and aud != APP_FB_PROJECT:
+        log.warning("SANAD_APP token_reject reason=aud aud=%s", aud[:64] or "-")
         return None
-    uid = str(info.get("user_id") or info.get("sub") or "").strip()
+    if APP_FB_PROJECT and iss and iss != "https://securetoken.google.com/" + APP_FB_PROJECT:
+        log.warning("SANAD_APP token_reject reason=iss iss=%s", iss[:64])
+        return None
+    if exp and exp <= now:
+        log.warning("SANAD_APP token_reject reason=expired")
+        return None
+    if not APP_FB_API_KEY:
+        log.warning("SANAD_APP token_reject reason=no_api_key")
+        return None
+    try:
+        resp = httpx.post("https://identitytoolkit.googleapis.com/v1/accounts:lookup",
+                          params={"key": APP_FB_API_KEY},
+                          json={"idToken": token}, timeout=8.0)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("SANAD_APP token_reject reason=network %s", type(exc).__name__)
+        return None
+    try:
+        body = resp.json() or {}
+    except Exception:  # noqa: BLE001
+        body = {}
+    if resp.status_code != 200:
+        msg = str(((body.get("error") or {}).get("message")) or "")[:80]
+        log.warning("SANAD_APP token_reject reason=google status=%s msg=%s",
+                    resp.status_code, msg or "-")
+        return None
+    users = body.get("users") or []
+    if not users:
+        log.warning("SANAD_APP token_reject reason=nouser")
+        return None
+    user = users[0] if isinstance(users[0], dict) else {}
+    uid = str(user.get("localId") or claims.get("sub") or "").strip()
     if not uid:
+        log.warning("SANAD_APP token_reject reason=nouid")
         return None
-    payload = {"uid": uid, "email": (info.get("email") or "").strip().lower(),
-               "email_verified": str(info.get("email_verified") or "").lower() == "true"}
+    payload = {"uid": uid,
+               "email": str(user.get("email") or claims.get("email") or "").strip().lower(),
+               "email_verified": bool(user.get("emailVerified"))}
     with _APP_TOK_LOCK:
         if len(_APP_TOK_CACHE) > 500:
             _APP_TOK_CACHE.clear()
-        _APP_TOK_CACHE[cache_key] = (payload, exp)
+        _APP_TOK_CACHE[cache_key] = (payload, exp or (now + 300))
+    log.info("SANAD_APP token_ok")
     return payload
 
 

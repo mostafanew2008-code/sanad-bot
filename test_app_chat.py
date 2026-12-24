@@ -48,30 +48,46 @@ class _Resp:
         return self._data
 
 
-GOOD = {"aud": bot.APP_FB_PROJECT, "user_id": "fb-uid-9", "email": "m@example.com",
-        "exp": str(int(_time.time()) + 600)}
+def make_token(claims: dict) -> str:
+    import base64 as _b64
+    head = _b64.urlsafe_b64encode(b'{"alg":"RS256","typ":"JWT"}').decode().rstrip("=")
+    body = _b64.urlsafe_b64encode(json.dumps(claims).encode()).decode().rstrip("=")
+    return head + "." + body + ".sig"
+
+
+PROJECT = bot.APP_FB_PROJECT
+ISS = "https://securetoken.google.com/" + PROJECT
+NOW = int(_time.time())
+GOOD_TOKEN = make_token({"aud": PROJECT, "iss": ISS, "exp": NOW + 600, "sub": "fb-uid-9",
+                         "email": "m@example.com", "email_verified": True})
+OTHER_AUD = make_token({"aud": "someone-elses-project", "iss": ISS, "exp": NOW + 600,
+                        "sub": "x"})
+BAD_ISS = make_token({"aud": PROJECT, "iss": "https://securetoken.google.com/other",
+                      "exp": NOW + 600, "sub": "x"})
+EXPIRED = make_token({"aud": PROJECT, "iss": ISS, "exp": NOW - 10, "sub": "x"})
 CALLS = []
 
 
-def fake_get(url, params=None, timeout=None):
-    tok = (params or {}).get("id_token", "")
+def fake_post(url, params=None, json=None, timeout=None):
+    tok = (json or {}).get("idToken", "")
     CALLS.append(tok)
-    if tok == "good-token":
-        return _Resp(200, dict(GOOD))
-    if tok == "other-project":
-        return _Resp(200, dict(GOOD, aud="someone-elses-project"))
-    if tok == "expired":
-        return _Resp(200, dict(GOOD, exp=str(int(_time.time()) - 10)))
-    return _Resp(400, {})
+    if tok == GOOD_TOKEN:
+        return _Resp(200, {"users": [{"localId": "fb-uid-9", "email": "m@example.com",
+                                      "emailVerified": True}]})
+    return _Resp(400, {"error": {"message": "INVALID_ID_TOKEN"}})
 
 
-bot.httpx.get = fake_get
-assert bot._app_verify_token("good-token")["uid"] == "fb-uid-9"
-assert bot._app_verify_token("good-token") is not None
+bot.httpx.post = fake_post
+assert bot._app_verify_token(GOOD_TOKEN)["uid"] == "fb-uid-9", "التوكن الصح ما اتحلش"
+assert len(CALLS) == 1
+assert bot._app_verify_token(GOOD_TOKEN) is not None
 assert len(CALLS) == 1, "التوكن الصح اتحقق منه مرتين بدل ما يتخزن"
-assert bot._app_verify_token("other-project") is None, "توكن مشروع تاني اتقبل"
-assert bot._app_verify_token("expired") is None, "توكن منتهي اتقبل"
+assert bot._app_verify_token(OTHER_AUD) is None, "توكن مشروع تاني اتقبل"
+assert bot._app_verify_token(BAD_ISS) is None, "توكن من مُصدر تاني اتقبل"
+assert bot._app_verify_token(EXPIRED) is None, "توكن منتهي اتقبل"
 assert bot._app_verify_token("junk") is None, "توكن فاضي/غلط اتقبل"
+assert bot._app_verify_token(make_token({"aud": PROJECT, "iss": ISS, "exp": NOW + 600,
+                                         "sub": "bad"})) is None, "جوجل رفضته وإحنا قبلناه"
 print("التوكن: المشروع والصلاحية بيتشافوا، والكاش شغال (PASS)")
 
 # ---------------------------------------------------------------- 2) الحدود
@@ -226,11 +242,11 @@ def post_token(token: str, body: dict) -> tuple[int, dict]:
         return exc.code, json.loads(exc.read().decode() or "{}")
 
 
-code, payload = post_token("good-token", {"device": "dev-a", "text": "إزيك"})
+code, payload = post_token(GOOD_TOKEN, {"device": "dev-a", "text": "إزيك"})
 assert code == 200, (code, payload)
 code, payload = post_token("junk", {"device": "dev-a", "text": "إزيك"})
 assert code == 401 and payload["error"] == "bad_token", (code, payload)
-code, payload = post_token("good-token", {"text": "من غير جهاز"})
+code, payload = post_token(GOOD_TOKEN, {"text": "من غير جهاز"})
 assert code == 200, (code, payload)
 print("HTTP: التوكن بيمشي من غير مفتاح، والتوكن الغلط 401 (PASS)")
 
