@@ -32,7 +32,47 @@ assert u4 == u1, "نفس الإيميل بحروف كبيرة أخد هوية ت
 u5 = bot._app_uid("dev-b", None)
 assert u5 != u1, "جهاز تاني من غير حساب اتلخبط مع الأول"
 assert bot._app_uid("", "c@example.com") != u1, "إيميل جديد أخد هوية قديمة"
-print("الهوية: الجهاز ثابت، والإيميل بيورث ذاكرة الجهاز (PASS)")
+assert bot._app_uid("dev-a", None, "fb-uid-1") == u1, "حساب Firebase ما ورثش ذاكرة الجهاز"
+print("الهوية: الجهاز ثابت، والإيميل والحساب بيورثوا ذاكرة الجهاز (PASS)")
+
+# ---------------------------------------------------------------- 1ب) توكن Firebase
+import time as _time
+
+
+class _Resp:
+    def __init__(self, code, data):
+        self.status_code = code
+        self._data = data
+
+    def json(self):
+        return self._data
+
+
+GOOD = {"aud": bot.APP_FB_PROJECT, "user_id": "fb-uid-9", "email": "m@example.com",
+        "exp": str(int(_time.time()) + 600)}
+CALLS = []
+
+
+def fake_get(url, params=None, timeout=None):
+    tok = (params or {}).get("id_token", "")
+    CALLS.append(tok)
+    if tok == "good-token":
+        return _Resp(200, dict(GOOD))
+    if tok == "other-project":
+        return _Resp(200, dict(GOOD, aud="someone-elses-project"))
+    if tok == "expired":
+        return _Resp(200, dict(GOOD, exp=str(int(_time.time()) - 10)))
+    return _Resp(400, {})
+
+
+bot.httpx.get = fake_get
+assert bot._app_verify_token("good-token")["uid"] == "fb-uid-9"
+assert bot._app_verify_token("good-token") is not None
+assert len(CALLS) == 1, "التوكن الصح اتحقق منه مرتين بدل ما يتخزن"
+assert bot._app_verify_token("other-project") is None, "توكن مشروع تاني اتقبل"
+assert bot._app_verify_token("expired") is None, "توكن منتهي اتقبل"
+assert bot._app_verify_token("junk") is None, "توكن فاضي/غلط اتقبل"
+print("التوكن: المشروع والصلاحية بيتشافوا، والكاش شغال (PASS)")
 
 # ---------------------------------------------------------------- 2) الحدود
 bot._APP_RL.clear()
@@ -49,6 +89,7 @@ print(f"الحدود: {bot.APP_DEV_PER_MIN}/دقيقة و{bot.APP_DEV_PER_DAY}/�
 
 # ---------------------------------------------------------------- 3) المحرك والذاكرة
 SEEN: list[tuple[list, str]] = []
+SYS: list[str] = []
 
 
 class _Reply:
@@ -58,6 +99,7 @@ class _Reply:
 
 async def fake_chat(settings, system, convo, prompt, **kwargs):
     SEEN.append((list(convo or []), prompt))
+    SYS.append(str(system or ""))
     if len(SEEN) == 1:
         return _Reply("تمام يا مصطفى، سجلت إن عندك امتحان فيزياء بكرة.")
     return _Reply("فاكر طبعًا: امتحان الفيزياء بكرة.")
@@ -91,6 +133,14 @@ async def run_engine() -> None:
     assert "مصطفى" not in convo3, "جهاز تاني شاف ذاكرة الأول"
     assert third["reply"]
     print("المحرك: رسالة تانية شافت كلام الأولى، وجهاز تاني ما شفهوش (PASS)")
+
+    await bot._app_chat("dev-en", "hello there", None, "en")
+    assert "Answer in English only" in SYS[-1], "مسار إنجليزي من غير تعليمات إنجليزي"
+    before = len(SYS)
+    await bot._app_chat("dev-ar", "اشرحلي يعني إيه صبر في سطرين", None, "ar")
+    assert len(SYS) == before + 1, "الرسالة العربي ما وصلتش للموديل"
+    assert "Answer in English only" not in SYS[-1], "عربي أخد تعليمات إنجليزي"
+    print("اللغة: إنجليزي بيطلب رد إنجليزي، وعربي ما بياخدهاش (PASS)")
 
 
 asyncio.run(run_engine())
@@ -144,6 +194,25 @@ assert code == 400 and payload["error"] == "no_identity", (code, payload)
 
 code, payload = post(b"{not json")
 assert code == 400 and payload["error"] == "bad_json", (code, payload)
+
+def post_token(token: str, body: dict) -> tuple[int, dict]:
+    req = urllib.request.Request(BASE + "/chat", data=json.dumps(body).encode(), method="POST")
+    req.add_header("Content-Type", "application/json")
+    req.add_header("Authorization", "Bearer " + token)
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            return resp.status, json.loads(resp.read().decode())
+    except urllib.error.HTTPError as exc:
+        return exc.code, json.loads(exc.read().decode() or "{}")
+
+
+code, payload = post_token("good-token", {"device": "dev-a", "text": "إزيك"})
+assert code == 200, (code, payload)
+code, payload = post_token("junk", {"device": "dev-a", "text": "إزيك"})
+assert code == 401 and payload["error"] == "bad_token", (code, payload)
+code, payload = post_token("good-token", {"text": "من غير جهاز"})
+assert code == 200, (code, payload)
+print("HTTP: التوكن بيمشي من غير مفتاح، والتوكن الغلط 401 (PASS)")
 
 bot._APP_RL.clear()
 bot._APP_RL["ip:127.0.0.1"] = [bot.time.time()] * bot.APP_IP_PER_MIN

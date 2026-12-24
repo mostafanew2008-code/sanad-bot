@@ -16534,6 +16534,54 @@ def _app_origins() -> tuple[str, ...]:
     return tuple(o.strip().rstrip("/") for o in raw.split(",") if o.strip())
 
 
+APP_FB_PROJECT = os.getenv("SANAD_FB_PROJECT", "mostaf3m-45190").strip()
+_APP_TOK_CACHE: dict[str, tuple[dict, float]] = {}
+_APP_TOK_LOCK = threading.Lock()
+
+
+def _app_verify_token(token: str) -> dict | None:
+    """توكن Firebase من التطبيق: جوجل هي اللي بتتحقق من التوقيع، وإحنا بنقارن المشروع.
+
+    الكاش بالمفتاح نفسه لحد انتهاء صلاحيته، عشان مش كل رسالة تروح لجوجل.
+    """
+    token = (token or "").strip()
+    if not token or len(token) > 4096:
+        return None
+    cache_key = hashlib.sha256(token.encode("utf-8")).hexdigest()[:32]
+    now = time.time()
+    with _APP_TOK_LOCK:
+        hit = _APP_TOK_CACHE.get(cache_key)
+        if hit and hit[1] > now + 30:
+            return hit[0]
+    try:
+        resp = httpx.get("https://oauth2.googleapis.com/tokeninfo",
+                         params={"id_token": token}, timeout=8.0)
+        if resp.status_code != 200:
+            return None
+        info = resp.json()
+    except Exception:  # noqa: BLE001
+        return None
+    try:
+        exp = float(info.get("exp") or 0)
+    except (TypeError, ValueError):
+        return None
+    if exp <= now:
+        return None
+    aud = str(info.get("aud") or "")
+    if APP_FB_PROJECT and aud != APP_FB_PROJECT:
+        return None
+    uid = str(info.get("user_id") or info.get("sub") or "").strip()
+    if not uid:
+        return None
+    payload = {"uid": uid, "email": (info.get("email") or "").strip().lower(),
+               "email_verified": str(info.get("email_verified") or "").lower() == "true"}
+    with _APP_TOK_LOCK:
+        if len(_APP_TOK_CACHE) > 500:
+            _APP_TOK_CACHE.clear()
+        _APP_TOK_CACHE[cache_key] = (payload, exp)
+    return payload
+
+
 def _app_rl_ok(bucket: str, cap: int, window: float) -> bool:
     """عدّاد بسيط في الذاكرة: حد في الدقيقة وحد في اليوم لكل جهاز، وحد للـIP."""
     now = time.time()
@@ -16563,37 +16611,38 @@ def _app_ensure_table() -> None:
     _APP_TABLE_READY = True
 
 
-def _app_uid(device: str, email: str | None) -> int:
-    """هوية ثابتة: الجهاز الأول، والإيميل بعد ما يسجّل دخول — والحساب بيورث ذاكرة الجهاز."""
+def _app_uid(device: str, email: str | None, fb_uid: str | None = None) -> int:
+    """هوية ثابتة: حساب Firebase الأول، وبعده الإيميل، وبعده الجهاز.
+
+    أول مرة الحساب يظهر، بيورث ذاكرة الجهاز اللي كان مستخدم قبله.
+    """
     device = (device or "").strip()[:120]
     email = (email or "").strip().casefold()[:160]
-    if not device and not email:
+    fb_uid = (fb_uid or "").strip()[:128]
+    if not device and not email and not fb_uid:
         raise ValueError("no_identity")
     _app_ensure_table()
+    keys = [k for k in (("fb:" + fb_uid) if fb_uid else "",
+                        ("email:" + email) if email else "",
+                        ("dev:" + device) if device else "") if k]
     with _lock:
         db = _db()
-        if email:
+        for key in keys:
             row = db.execute("SELECT user_id FROM sanad_app_devices WHERE k = ?",
-                             ("email:" + email,)).fetchone()
+                             (key,)).fetchone()
             if row:
                 db.execute("UPDATE sanad_app_devices SET last_seen = ? WHERE k = ?",
-                           (now_iso(), "email:" + email))
-                db.commit()
-                return int(row["user_id"])
-        row = db.execute("SELECT user_id FROM sanad_app_devices WHERE k = ?",
-                         ("dev:" + device,)).fetchone() if device else None
-        if row:
-            uid = int(row["user_id"])
+                           (now_iso(), key))
+                uid = int(row["user_id"])
+                break
         else:
-            seed = ("email:" + email) if (email and not device) else ("dev:" + device)
+            seed = keys[0]
             uid = APP_UID_BASE + (zlib.crc32(seed.encode("utf-8")) % 1_000_000_000)
         stamp = now_iso()
-        if device:
-            db.execute("INSERT OR IGNORE INTO sanad_app_devices(k, user_id, created_at, last_seen)"
-                       " VALUES (?,?,?,?)", ("dev:" + device, uid, stamp, stamp))
-        if email:
-            db.execute("INSERT OR IGNORE INTO sanad_app_devices(k, user_id, created_at, last_seen)"
-                       " VALUES (?,?,?,?)", ("email:" + email, uid, stamp, stamp))
+        # بنربط الهوية الأقوى بس: الجهاز ما بيتحولش لحساب، عشان لو حد خرج من
+        # حسابه على جهاز مشترك اللي بعده ما يلقاش كلامه.
+        db.execute("INSERT OR IGNORE INTO sanad_app_devices(k, user_id, created_at, last_seen)"
+                   " VALUES (?,?,?,?)", (keys[0], uid, stamp, stamp))
         db.commit()
     return uid
 
@@ -16675,14 +16724,15 @@ def _app_name(uid: int) -> str:
         return ""
 
 
-async def _app_chat(device: str, text: str, email: str | None, lang: str = "ar") -> dict:
+async def _app_chat(device: str, text: str, email: str | None, lang: str = "ar",
+                     fb_uid: str | None = None) -> dict:
     """رسالة واحدة من التطبيق: نفس محرك سند، ورد واحد JSON."""
     started = time.monotonic()
     app = _APP_STATE.get("app")
     if app is None:
         raise RuntimeError("app_not_ready")
     settings = app.bot_data.get("settings") or load()
-    uid = await asyncio.to_thread(_app_uid, device, email)
+    uid = await asyncio.to_thread(_app_uid, device, email, fb_uid)
     name = await asyncio.to_thread(_app_name, uid)
     try:
         await asyncio.to_thread(touch_user, uid, None, name)
@@ -16710,12 +16760,17 @@ async def _app_chat(device: str, text: str, email: str | None, lang: str = "ar")
             log.info("SANAD_APP quick uid=%s chars=%d", uid_tag(uid), len(reply))
         else:
             deep = _deep_question(text)
+            system = chat_system(user_name=name or None, mode=get_persona(uid),
+                                 extra=persona_style(uid))
+            english = str(lang or "").lower().startswith("en")
+            if english:
+                # واجهة إنجليزي: الرد إنجليزي، وممنوع يقلب عربي في نص الكلام
+                system += ("\n\nThe app interface is in English. Answer in English only,"
+                           " in the same warm short style.")
             await _answer(
-                update, context,
-                chat_system(user_name=name or None, mode=get_persona(uid),
-                            extra=persona_style(uid)),
+                update, context, system,
                 text, max_tokens=1800 if deep else 340, deliberate=deep,
-                model_profile=chat_profile(text, deep))
+                model_profile=chat_profile(text, deep), latin_ok=english)
             reply = message.texts[-1] if message.texts else ""
     reply = (reply or "").strip()
     ms = int((time.monotonic() - started) * 1000)
@@ -16762,15 +16817,25 @@ class _HealthHandler(BaseHTTPRequestHandler):
 
     def _app_chat_post(self) -> None:
         """POST /chat — التطبيق بيبعت رسالة، وسند بيرد من نفس المحرك."""
-        secret = _app_secret()
-        if not secret:
-            self._app_json(503, {"error": "chat_off"})
-            return
-        key = (self.headers.get("X-Sanad-Key") or "").strip()
-        if not hmac.compare_digest(key, secret):
-            log.info("SANAD_APP auth_fail")
-            self._app_json(403, {"error": "bad_key"})
-            return
+        auth = (self.headers.get("Authorization") or "").strip()
+        token_user = None
+        if auth.lower().startswith("bearer "):
+            # توكن Firebase: جوجل بتتحقق من التوقيع، ومفيش سر في المتصفح
+            token_user = _app_verify_token(auth[7:])
+            if token_user is None:
+                log.info("SANAD_APP auth_fail bucket=token")
+                self._app_json(401, {"error": "bad_token"})
+                return
+        if token_user is None:
+            secret = _app_secret()
+            if not secret:
+                self._app_json(503, {"error": "chat_off"})
+                return
+            key = (self.headers.get("X-Sanad-Key") or "").strip()
+            if not hmac.compare_digest(key, secret):
+                log.info("SANAD_APP auth_fail bucket=key")
+                self._app_json(403, {"error": "bad_key"})
+                return
         ip = ((self.headers.get("X-Forwarded-For") or "").split(",")[0].strip()
               or (self.client_address[0] if self.client_address else "") or "?")
         if not _app_rl_ok("ip:" + ip, APP_IP_PER_MIN, 60.0):
@@ -16800,10 +16865,14 @@ class _HealthHandler(BaseHTTPRequestHandler):
         if not text:
             self._app_json(400, {"error": "empty"})
             return
-        if not device and not email:
+        if not device and not email and not token_user:
             self._app_json(400, {"error": "no_identity"})
             return
-        who = "dev:" + (device or (email or ""))
+        fb_uid = (token_user or {}).get("uid")
+        if token_user:
+            device = device or ""
+            email = email or (token_user.get("email") or None)
+        who = ("fb:" + fb_uid) if fb_uid else ("dev:" + (device or (email or "")))
         if not _app_rl_ok(who + ":m", APP_DEV_PER_MIN, 60.0):
             log.info("SANAD_APP rl bucket=device_min")
             self._app_json(429, {"error": "slow_down"})
@@ -16816,7 +16885,8 @@ class _HealthHandler(BaseHTTPRequestHandler):
         if loop is None or not loop.is_running():
             self._app_json(503, {"error": "starting"})
             return
-        fut = asyncio.run_coroutine_threadsafe(_app_chat(device, text, email, lang), loop)
+        fut = asyncio.run_coroutine_threadsafe(
+            _app_chat(device, text, email, lang, fb_uid), loop)
         try:
             result = fut.result(timeout=90)
         except concurrent.futures.TimeoutError:
