@@ -2574,6 +2574,26 @@ ANSWER_TOTAL_BUDGET = float(os.getenv("SANAD_TURN_BUDGET", "25") or 25)
 ANSWER_RETRY_TIMEOUT = float(os.getenv("SANAD_RETRY_TIMEOUT", "9") or 9)
 
 
+# الردود دي مكتوبة في البرومبت بنفس لفظها عن قصد — رد الهوية ورد «مين عملك».
+# من غير القايمة دي، حارس «ردد تعليماته» بيمسكها ويستبدلها كل مرة.
+_PROMPT_ECHO_ALLOWED = (
+    "أنا سند، مساعدك: بظبط مذاكرتك ويومك وترجمتك وملفاتك.",
+    "صاحب البوت عملي.",
+)
+
+
+_ECHO_TRIM = " .،:\u0022\u0027\u00ab\u00bb()"
+
+
+def _echo_norm(text: str) -> str:
+    return re.sub(r"\s+", " ", text or "").strip(_ECHO_TRIM)
+
+
+def _echo_allowed(probe: str) -> bool:
+    clean = _echo_norm(probe)
+    return any(clean == _echo_norm(ok) for ok in _PROMPT_ECHO_ALLOWED)
+
+
 def _prompt_echo(body: str, system: str) -> bool:
     """هل الرد فيه جملة من تعليمات النظام؟ (حرفيًا أو من العلامات المعروفة)"""
     text = (body or "").strip()
@@ -2585,8 +2605,8 @@ def _prompt_echo(body: str, system: str) -> bool:
         return False
     flat = re.sub(r"\s+", " ", system)
     for sentence in re.split(r"(?<=[.!؟?])\s+|\n", text):
-        probe = re.sub(r"\s+", " ", sentence).strip(" .،:\"'«»()\"")
-        if len(probe) >= 18 and probe in flat:
+        probe = _echo_norm(sentence)
+        if len(probe) >= 18 and probe in flat and not _echo_allowed(probe):
             return True
     return False
 
@@ -2604,8 +2624,8 @@ def _strip_prompt_echo(body: str, system: str) -> tuple[str, bool]:
             continue
         keep = []
         for sentence in re.split(r"(?<=[.!؟?])\s+", line):
-            probe = re.sub(r"\s+", " ", sentence).strip(" .،:\"'«»()\"")
-            if flat and len(probe) >= 18 and probe in flat:
+            probe = _echo_norm(sentence)
+            if flat and len(probe) >= 18 and probe in flat and not _echo_allowed(probe):
                 hit = True
                 continue
             keep.append(sentence)
