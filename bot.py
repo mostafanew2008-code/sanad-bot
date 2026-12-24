@@ -2186,7 +2186,14 @@ async def _gemini(client: httpx.AsyncClient, settings: Settings, model: str,
     if not text:
         raise LLMError(f"{model}: رد فاضي ({cand.get('finishReason')})")
 
-    tokens = int((data.get("usageMetadata") or {}).get("totalTokenCount") or 0)
+    usage = data.get("usageMetadata") or {}
+    tokens = int(usage.get("totalTokenCount") or 0)
+    # كل نداء بيسجل: وقف ليه، وكام توكن راح في التفكير وكام في الرد الظاهر
+    log.info("SANAD_TOKENS model=%s call=single think=%s max=%s finish=%s prompt=%s out=%s"
+             " thoughts=%s total=%s chars=%d",
+             model, mode, max_tokens, cand.get("finishReason"),
+             usage.get("promptTokenCount"), usage.get("candidatesTokenCount"),
+             usage.get("thoughtsTokenCount"), usage.get("totalTokenCount"), len(text))
     return text, tokens
 
 
@@ -2281,12 +2288,16 @@ async def _stream_gemini(client, settings: Settings, model: str, system: str,
     """نفس نداء Gemini بس بالبث: بيرجّع أجزاء النص واحدة واحدة."""
     gen: dict = {"maxOutputTokens": max_tokens}
     budget = settings.thinking_budget if not deliberate or settings.thinking_budget < 0 else max(1024, settings.thinking_budget)
-    _set_thinking(gen, model, budget)
+    think_mode = _set_thinking(gen, model, budget)
     payload: dict = {"contents": contents, "generationConfig": gen}
     if system:
         payload["system_instruction"] = {"parts": [{"text": system}]}
     url = GEMINI_STREAM_URL.format(model=model)
     headers = {"x-goog-api-key": settings.gemini_api_key}
+    usage: dict = {}
+    last_finish = ""
+    chars = 0
+    thought_chars = 0
     async with client.stream("POST", url, json=payload, headers=headers) as resp:
         if resp.status_code == 429:
             await resp.aread()
@@ -2304,12 +2315,25 @@ async def _stream_gemini(client, settings: Settings, model: str, system: str,
                 obj = json.loads(chunk)
             except ValueError:
                 continue
+            if obj.get("usageMetadata"):
+                usage = obj.get("usageMetadata") or {}
             for cand in obj.get("candidates") or []:
+                if cand.get("finishReason"):
+                    last_finish = cand.get("finishReason")
                 for part in (cand.get("content") or {}).get("parts") or []:
                     if isinstance(part, dict) and not part.get("thought"):
                         piece = part.get("text") or ""
                         if piece:
+                            chars += len(piece)
                             yield piece
+                    elif isinstance(part, dict) and part.get("thought"):
+                        thought_chars += len(part.get("text") or "")
+    log.info("SANAD_TOKENS model=%s call=stream think=%s max=%s finish=%s prompt=%s out=%s"
+             " thoughts=%s total=%s chars=%d thought_chars=%d",
+             model, think_mode, max_tokens, last_finish or "-",
+             usage.get("promptTokenCount"), usage.get("candidatesTokenCount"),
+             usage.get("thoughtsTokenCount"), usage.get("totalTokenCount"),
+             chars, thought_chars)
 
 
 async def _stream_cloudflare(client, settings: Settings, system: str,
