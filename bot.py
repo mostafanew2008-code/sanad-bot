@@ -2589,8 +2589,14 @@ def _echo_norm(text: str) -> str:
     return re.sub(r"\s+", " ", text or "").strip(_ECHO_TRIM)
 
 
+# أمثلة دافية في البرومبت مقصود إن الموديل يستخدمها
+_PROMPT_ECHO_ALLOWED_PREFIX = ("فاكرك طبعًا", "فاكرك طبعا")
+
+
 def _echo_allowed(probe: str) -> bool:
     clean = _echo_norm(probe)
+    if any(clean.startswith(prefix) for prefix in _PROMPT_ECHO_ALLOWED_PREFIX):
+        return True
     return any(clean == _echo_norm(ok) for ok in _PROMPT_ECHO_ALLOWED)
 
 

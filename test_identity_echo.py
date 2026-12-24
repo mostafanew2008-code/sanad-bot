@@ -21,6 +21,9 @@ print("رد الهوية: ما بيتلمسش (PASS)")
 assert bot._prompt_echo(OWNER, SYSTEM) is False
 print("رد «مين عملك»: ما بيتلمسش (PASS)")
 
+assert bot._prompt_echo("فاكرك طبعًا يا مصطفى.", SYSTEM) is False, "المثال الدافي اتمسك"
+print("المثال الدافي «فاكرك طبعًا»: ما بيتلمسش (PASS)")
+
 # 3) التكرار الحقيقي لسه بيتمسك
 real = "ممنوع تنادي اللي بتكلمه باسمه أو تبدأ الرد باسمه أو بتحية باسمه."
 assert bot._prompt_echo(real, SYSTEM) is True, "التكرار الحقيقي عدّى"
