@@ -97,6 +97,7 @@ assert "finish=MAX_TOKENS" in out, out
 assert "thoughts=298" in out, out
 assert "out=42" in out, out
 assert "max=340" in out, out
+assert "answer=340" in out, out
 assert "صاحب" not in out, "نص الرد اتسجل في اللوج"
 print("النداء العادي: finishReason والتوكنز (منهم التفكير) بيتسجلوا، من غير نص الرد (PASS)")
 
@@ -150,6 +151,42 @@ sent = client.requests[0]
 assert sent["generationConfig"]["maxOutputTokens"] == 340, sent
 assert sent["generationConfig"].get("thinkingConfig") == {"thinkingBudget": 0}, sent
 print("الطلب: سقف الرد 340 وthinkingBudget=0 زي ما الإعدادات بتقول (PASS)")
+
+# ------------------------------------------------------------------ 5) التفكير شغال: للرد ميزانيته لوحده
+bot._THINK_MODE["gemini-test"] = "level"
+try:
+    stream, handler, log = _capture()
+    try:
+        client = _Client(CUT)
+        asyncio.run(bot._gemini(client, SETTINGS, "gemini-test", "sys", CONTENTS, 340))
+    finally:
+        log.removeHandler(handler)
+    out = stream.getvalue()
+    sent = client.requests[0]
+    assert "think=level" in out, out
+    assert "answer=340" in out, out
+    assert "max=852" in out, out
+    assert sent["generationConfig"]["maxOutputTokens"] == 852, sent
+    assert sent["generationConfig"]["thinkingConfig"] == {"thinkingLevel": "low"}, sent
+finally:
+    bot._THINK_MODE.pop("gemini-test", None)
+print("التفكير شغال: الرد ليه 340 لوحده و512 للتفكير فوقهم (PASS)")
+
+# ------------------------------------------------------------------ 6) ونفس الحاجة في البث
+bot._THINK_MODE["gemini-test"] = "level"
+try:
+    stream, handler, log = _capture()
+    try:
+        client = _Client({}, LINES)
+        asyncio.run(bot._collect(
+            bot._stream_gemini(client, SETTINGS, "gemini-test", "sys", CONTENTS, 340), None))
+    finally:
+        log.removeHandler(handler)
+    out = stream.getvalue()
+    assert "answer=340" in out and "max=852" in out, out
+finally:
+    bot._THINK_MODE.pop("gemini-test", None)
+print("البث مع التفكير: نفس الميزانية المنفصلة (PASS)")
 
 # ------------------------------------------------------------------ 5) سؤال الهوية له رد كامل
 CHAT = bot.chat_system(user_name=None, mode=None, extra="")

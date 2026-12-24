@@ -2127,6 +2127,22 @@ def _openai_messages(system: str, history: list[tuple[str, str]], user_text: str
 
 # كل موديل بيتعلم مرة واحدة إزاي نقفل «التفكير» بتاعه (أسرع رد)
 _THINK_MODE: dict[str, str] = {}
+# لما التفكير يبقى شغال، بيتحسب من نفس سقف الرد. السقف ده زيادة عليه،
+# عشان الرد الظاهر يبقى له ميزانيته الكاملة مهما فكّر الموديل.
+THINK_ALLOWANCE = int(os.getenv("SANAD_THINK_ALLOWANCE", "512") or 512)
+
+
+def _thinking_on(mode: str, budget: int) -> bool:
+    if mode == "off":
+        return False
+    if mode == "budget" and budget == 0:
+        return False
+    return True
+
+
+def _output_budget(max_tokens: int, mode: str, budget: int) -> int:
+    """سقف الطلب = ميزانية الرد + مساحة التفكير، بدل ما الاتنين يتقاسموا واحد."""
+    return int(max_tokens) + (THINK_ALLOWANCE if _thinking_on(mode, budget) else 0)
 
 
 def _set_thinking(gen: dict, model: str, budget: int) -> str:
@@ -2140,9 +2156,10 @@ def _set_thinking(gen: dict, model: str, budget: int) -> str:
 
 async def _gemini(client: httpx.AsyncClient, settings: Settings, model: str,
                   system: str, contents: list[dict], max_tokens: int, deliberate: bool = False) -> tuple[str, int]:
-    gen: dict = {"maxOutputTokens": max_tokens}
     budget = settings.thinking_budget if not deliberate or settings.thinking_budget < 0 else max(1024, settings.thinking_budget)
-    mode = _set_thinking(gen, model, budget)
+    mode = _set_thinking({}, model, budget)
+    gen: dict = {"maxOutputTokens": _output_budget(max_tokens, mode, budget)}
+    _set_thinking(gen, model, budget)
     if deliberate and mode == "level":
         gen["thinkingConfig"] = {"thinkingLevel": "medium"}
     payload: dict = {"contents": contents, "generationConfig": gen}
@@ -2189,9 +2206,9 @@ async def _gemini(client: httpx.AsyncClient, settings: Settings, model: str,
     usage = data.get("usageMetadata") or {}
     tokens = int(usage.get("totalTokenCount") or 0)
     # كل نداء بيسجل: وقف ليه، وكام توكن راح في التفكير وكام في الرد الظاهر
-    log.info("SANAD_TOKENS model=%s call=single think=%s max=%s finish=%s prompt=%s out=%s"
+    log.info("SANAD_TOKENS model=%s call=single think=%s max=%s answer=%s finish=%s prompt=%s out=%s"
              " thoughts=%s total=%s chars=%d",
-             model, mode, max_tokens, cand.get("finishReason"),
+             model, mode, gen.get("maxOutputTokens"), max_tokens, cand.get("finishReason"),
              usage.get("promptTokenCount"), usage.get("candidatesTokenCount"),
              usage.get("thoughtsTokenCount"), usage.get("totalTokenCount"), len(text))
     return text, tokens
@@ -2286,9 +2303,10 @@ async def _cloudflare(client, settings: Settings, system: str,
 async def _stream_gemini(client, settings: Settings, model: str, system: str,
                          contents: list[dict], max_tokens: int, deliberate: bool = False):
     """نفس نداء Gemini بس بالبث: بيرجّع أجزاء النص واحدة واحدة."""
-    gen: dict = {"maxOutputTokens": max_tokens}
     budget = settings.thinking_budget if not deliberate or settings.thinking_budget < 0 else max(1024, settings.thinking_budget)
-    think_mode = _set_thinking(gen, model, budget)
+    think_mode = _set_thinking({}, model, budget)
+    gen: dict = {"maxOutputTokens": _output_budget(max_tokens, think_mode, budget)}
+    _set_thinking(gen, model, budget)
     payload: dict = {"contents": contents, "generationConfig": gen}
     if system:
         payload["system_instruction"] = {"parts": [{"text": system}]}
@@ -2328,9 +2346,9 @@ async def _stream_gemini(client, settings: Settings, model: str, system: str,
                             yield piece
                     elif isinstance(part, dict) and part.get("thought"):
                         thought_chars += len(part.get("text") or "")
-    log.info("SANAD_TOKENS model=%s call=stream think=%s max=%s finish=%s prompt=%s out=%s"
+    log.info("SANAD_TOKENS model=%s call=stream think=%s max=%s answer=%s finish=%s prompt=%s out=%s"
              " thoughts=%s total=%s chars=%d thought_chars=%d",
-             model, think_mode, max_tokens, last_finish or "-",
+             model, think_mode, gen.get("maxOutputTokens"), max_tokens, last_finish or "-",
              usage.get("promptTokenCount"), usage.get("candidatesTokenCount"),
              usage.get("thoughtsTokenCount"), usage.get("totalTokenCount"),
              chars, thought_chars)
