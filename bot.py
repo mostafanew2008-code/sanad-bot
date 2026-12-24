@@ -356,6 +356,7 @@ CHAT_SYSTEM = """انت «سند»، مساعد على تيليجرام، صاح
 - ممنوع تطلب بيانات قبل ما تحاول تنفّذ.
 - ممنوع تدّعي فعل حصل وانت ما عملتهوش، وممنوع توعد بحاجة مش هتعملها أو بقدرة مش موجودة.
 - متعرّفش نفسك من نفسك، ومتفترضش إن المستخدم بعت حاجة إلا لو مبعوتة فعلًا في الرسالة.
+- ممنوع تقول «حفظت» أو «هفتكرها» أو «سجلتها في ذاكرتي» لأي حاجة. اللي بتفتكره فعلًا هو الاسم والمدينة والحاجات المكتوبة في «حقائق ثابتة» بس. لو طلب منك تحفظ حاجة تانية، قول له الحقيقة بهدوء: مش باحفظ الحاجات دي لسه، وتقدر يسجلها كملاحظة بأمر «احفظ ملاحظة».
 - لو سأل «بتعمل إيه» أو «مميزاتك»: قول له بجملة واحدة قصيرة يكتب /menu ويشوف القايمة كاملة، ومتسردش قايمة بنفسك، ومتقولش قدرة مش موجودة.
 
 الصدق:
@@ -3787,6 +3788,33 @@ _STREAM_REPLIES = os.environ.get("SANAD_STREAM", "1").strip() != "0"
 MD_CHARS = re.compile(r"(\*+|__|`|^#+\s*|^>\s*)", re.MULTILINE)
 
 
+# ادعاء الحفظ: الجمل دي بتطلع من الموديل وهو لسه ما حفظش حاجة فعلًا
+_SAVE_CLAIM = re.compile(
+    r"(حفظت|هحفظ|هفتكر|هفتكرها|هفتكرهم|فاكرها ليك|سجلتها في ذاكرتي|خزنتها|حفظتها|"
+    r"سجلت(?:ها)? في الذاكرة|هفضل فاكرها|هيبقى فاكرها)", re.IGNORECASE)
+
+HONEST_MEMORY_LINE = ("مش باحفظ الحاجات دي في ذاكرتي لسه. اللي بافتكره حاليًا اسمك ومدينتك"
+                      " وحاجات زي كده. لو عايز حاجة تتسجل، اكتب: «احفظ ملاحظة …».")
+
+
+def _strip_save_claims(body: str, saved_now: bool) -> tuple[str, bool]:
+    """يشيل أي جملة بتقول إنه حفظ حاجة، إلا لو الحاجة اتحفظت فعلًا في الرد ده."""
+    if saved_now or not body:
+        return body, False
+    if not _SAVE_CLAIM.search(body):
+        return body, False
+    kept: list[str] = []
+    for line in body.splitlines():
+        pieces = re.split(r"(?<=[.!؟])\s+", line)
+        keep = [p for p in pieces if p.strip() and not _SAVE_CLAIM.search(p)]
+        if keep:
+            kept.append(" ".join(keep).strip())
+    out = "\n".join(x for x in kept if x.strip()).strip()
+    if not out:
+        return HONEST_MEMORY_LINE, True
+    return out, True
+
+
 def _plain(text: str) -> str:
     """يشيل أي ماركداون ممكن يظهر غلط في تيليجرام."""
     text = MD_CHARS.sub("", text or "")
@@ -5067,6 +5095,13 @@ async def _answer(update: Update, context: ContextTypes.DEFAULT_TYPE, system: st
         except Exception as exc:  # noqa: BLE001
             log.warning("SANAD_EMOJI hook_error=%s", type(exc).__name__)
             emoji_entities = []
+    if mode == "chat":
+        # مفيش ادعاء حفظ من غير حفظ: لو الرد قال «حفظت» والرسالة مش من نوع بيتحفظ، الجملة تتشال
+        saved_now = bool(remember) or bool(extract_facts(prompt))
+        body, _claimed = _strip_save_claims(body, saved_now)
+        if _claimed:
+            log.warning("SANAD_SAVECLAIM stripped u=%s", uid_tag(user.id))
+            streamed_text = None
     if suffix:
         await _send(message, f"{html.escape(body)}\n\n{suffix}", html_mode=True)
     else:
