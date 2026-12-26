@@ -4925,6 +4925,17 @@ async def _answer(update: Update, context: ContextTypes.DEFAULT_TYPE, system: st
     message = update.effective_message
     user = update.effective_user
 
+    # «انسى …» / «امسح …»: بيتمسح فعلًا، ورد صريح باللي حصل، ومن غير أي نداء موديل
+    if mode == "chat" and not attachments:
+        forget_target = _forget_request(prompt)
+        if forget_target:
+            removed = await asyncio.to_thread(mem_forget, user.id, forget_target)
+            line = ("مسحت اللي كان عندي عن ده." if removed
+                    else "مفيش حاجة عندي عن ده أمسحها.")
+            await _send(message, line)
+            log.info("SANAD_MEM forget u=%s removed=%d", uid_tag(user.id), removed)
+            return line
+
     # الحد اليومي: المالك معفي، والباقي بيتحسب عليهم كل رد من الموديل
     if limits is not None:
         try:
@@ -4965,7 +4976,7 @@ async def _answer(update: Update, context: ContextTypes.DEFAULT_TYPE, system: st
     if not attachments:
         facts = await asyncio.to_thread(mem_facts, user.id)
         if facts:
-            system = system + mem_facts_block(facts)
+            system = system + mem_facts_block(facts, prompt)
     recent_msgs = [] if attachments else (remembered or history(user.id, settings.memory_turns * 2))
     convo = recent_msgs
     if old:
@@ -7572,9 +7583,31 @@ def mem_facts(user_id: int) -> list[tuple[str, str]]:
         return []
 
 
-def mem_facts_block(facts: list[tuple[str, str]]) -> str:
+def _fact_words(text: str) -> set[str]:
+    return {w for w in re.findall(r"[\w\u0621-\u064A]{3,}", (text or "").casefold())}
+
+
+def mem_facts_block(facts: list[tuple[str, str]], prompt: str = "") -> str:
     if not facts:
         return ""
+    # الحقائق اللي المستخدم قال «افتكرها» بتتحط لو ليها صلة بالسؤال،
+    # والاسم والمدينة وغيرهما بتفضل دايمًا. عشان البرومبت ما يتخنش.
+    wanted = _fact_words(prompt)
+    picked: list[tuple[str, str]] = []
+    loose: list[tuple[str, str]] = []
+    for kind, value in facts:
+        if kind != FACT_KIND:
+            picked.append((kind, value))
+        elif wanted & _fact_words(value):
+            picked.append((kind, value))
+        else:
+            loose.append((kind, value))
+    # الحقائق اللي ملهاش كلمة مشتركة بتظهر بس لو السؤال نفسه عن الذاكرة
+    cue = any(c in (prompt or "") for c in ("فاكر", "فاكرة", "افتكر", "قلتلك", "قولتلك",
+                                            "بتعرف عني", "عني إيه", "عني ايه"))
+    if cue:
+        picked.extend(loose[:4])
+    facts = picked[:16]
     lines = "\n".join(f"- {kind}: {value}" for kind, value in facts)
     return ("\n\nحقائق ثابتة عن اللي بتكلمه (دي بس اللي تعرفه عنه — أي حاجة مش مكتوبة هنا "
             "معناها إنك متعرفهاش، ومتقولهاش من دماغك):\n" + lines)
@@ -7593,6 +7626,71 @@ def mem_recall(user_id: int, limit: int) -> tuple[list[tuple[str, str]], str]:
     return data["turns"][-limit:], data["profile"]
 
 
+REMEMBER_HINTS = ("افتكر", "إفتكر", "خلي بالك", "خلى بالك", "خد بالك", "خُد بالك",
+                  "احفظ", "إحفظ", "متنساش", "ماتنساش", "سجل عندك", "سجّل عندك")
+FORGET_HINTS = ("انسى", "إنسى", "امسح", "إمسح", "شيل من ذاكرتك", "متفتكرش")
+FACT_KIND = "فاكت"
+
+
+def _strip_hint(text: str, hints: tuple[str, ...]) -> str:
+    low = (text or "").strip()
+    for hint in sorted(hints, key=len, reverse=True):
+        idx = low.find(hint)
+        if idx >= 0:
+            rest = low[idx + len(hint):]
+            rest = re.sub(r"^(?:\s*(?:إن|ان|أن|عن|بـ|ب)\s*)", "", rest)
+            return rest.strip(" :،-\n\t")
+    return ""
+
+
+def _wants_remember(text: str) -> bool:
+    low = (text or "").strip()
+    if not low or len(low) > 300:
+        return False
+    return any(h in low for h in REMEMBER_HINTS)
+
+
+def _remember_statement(text: str) -> str | None:
+    """الجملة اللي المستخدم عايز سند يفتكرها — أي حاجة، مش بس الاسم والمدينة."""
+    body = _strip_hint(text, REMEMBER_HINTS)
+    if len(body) < 3:
+        return None
+    return body[:160]
+
+
+def _forget_request(text: str) -> str | None:
+    """«انسى إن …» / «امسح … من ذاكرتك» → اللي عايز يتمسح."""
+    low = (text or "").strip()
+    if not low or len(low) > 300:
+        return None
+    if not any(h in low for h in FORGET_HINTS):
+        return None
+    body = _strip_hint(low, FORGET_HINTS)
+    body = re.sub(r"\s*(?:من ذاكرتك|من الذاكرة|من عندك|خلاص)\s*$", "", body).strip(" :،-")
+    if body in ("كل حاجة", "كل حاجه", "الكل", "كلها", "كل حاجة عني", "أي حاجة", "اي حاجة"):
+        return "*"
+    return body or "*"
+
+
+def mem_forget(user_id: int, needle: str) -> int:
+    """يمسح الحقائق اللي فيها النص ده. بيرجع عدد اللي اتمسح."""
+    store = _mem()
+    if store is None:
+        return 0
+    needle = (needle or "").strip()
+    removed = 0
+    try:
+        for kind, value in store.facts(user_id, 200):
+            if needle == "*" or needle in value or needle in kind:
+                try:
+                    removed += int(store.delete_fact(user_id, kind, value) or 0)
+                except Exception:  # noqa: BLE001
+                    pass
+    except Exception as exc:  # noqa: BLE001
+        log.warning("mem_forget failed: %s", type(exc).__name__)
+    return removed
+
+
 def mem_remember(user_id: int, user_text: str, reply_text: str) -> None:
     """بيسجل التبادل، ولو الرسالة تصحيح بيحفظه في البروفايل عشان ما يتنسيش."""
     store = _mem()
@@ -7609,6 +7707,14 @@ def mem_remember(user_id: int, user_text: str, reply_text: str) -> None:
                 store.save_fact(user_id, kind, value)
             except Exception as exc:  # noqa: BLE001
                 log.warning("save_fact failed: %s", type(exc).__name__)
+        if _wants_remember(user_text):
+            statement = _remember_statement(user_text)
+            if statement:
+                try:
+                    store.save_fact(user_id, FACT_KIND, statement)
+                    log.info("SANAD_MEM saved_fact chars=%d", len(statement))
+                except Exception as exc:  # noqa: BLE001
+                    log.warning("save_fact failed: %s", type(exc).__name__)
         profile = data["profile"]
         if _looks_like_correction(user_text):
             line = "تصحيح من المستخدم: " + (user_text or "").strip()[:200]
@@ -16776,6 +16882,14 @@ def _app_client_ip(headers) -> str:
     return ""
 
 
+def _mask_ip(ip: str) -> str:
+    """عنوان مقنّع للسجل: أول أوكتين بس، عشان نعرف القفزة من غير ما نخزن عنوان كامل."""
+    parts = (ip or "").split(".")
+    if len(parts) == 4:
+        return ".".join(parts[:2] + ["x", "x"])
+    return (ip or "?")[:12] + ("…" if len(ip or "") > 12 else "")
+
+
 def _app_global_ok(is_owner: bool) -> bool:
     """سقف عام لليوم. جزء محجوز للمالك، والباقي للكل."""
     if is_owner:
@@ -17135,6 +17249,9 @@ class _HealthHandler(BaseHTTPRequestHandler):
             return
         ip = (_app_client_ip(self.headers)
               or (self.client_address[0] if self.client_address else "") or "?")
+        log.info("SANAD_APP ip addr=%s cf=%s xff=%s", _mask_ip(ip),
+                 bool(self.headers.get("CF-Connecting-IP")),
+                 len([p for p in (self.headers.get("X-Forwarded-For") or "").split(",") if p.strip()]))
         if not _app_rl_ok("ip:" + ip, APP_IP_PER_MIN, 60.0):
             log.info("SANAD_APP rl bucket=ip_min")
             self._app_json(429, {"error": "slow_down"})
