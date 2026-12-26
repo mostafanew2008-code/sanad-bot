@@ -98,6 +98,16 @@ assert "صاحبي التاني اسمه سامح" not in left
 assert "كريم" in left, "النسيان مسح حاجة تانية"
 print("النسيان: «انسى» بتمسح اللي طلبه بالظبط وبس (PASS)")
 
+# كلام المحادثة نفسه لازم يتمسح كمان، وإلا الموديل يفضل شايف الحاجة في السياق
+STORE.save(UID, "", [("user", "افتكر إن صاحبي التاني اسمه سامح"), ("model", "تمام"),
+                     ("user", "ازيك"), ("model", "أهلاً")])
+bot.mem_remember(UID, "افتكر إن صاحبي التاني اسمه سامح", "تمام")
+bot.mem_forget(UID, "سامح")
+turns_left = STORE.load(UID)["turns"]
+assert all("سامح" not in str(t) for t in turns_left), turns_left
+assert len(turns_left) == 2, turns_left
+print("النسيان بيمسح كلام المحادثة اللي فيه الحاجة وبيسيب الباقي (PASS)")
+
 removed_all = bot.mem_forget(UID, "*")
 assert removed_all == len(left), (removed_all, left)
 assert STORE.facts(UID) == []

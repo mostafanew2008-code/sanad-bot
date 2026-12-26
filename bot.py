@@ -7690,6 +7690,22 @@ def mem_forget(user_id: int, needle: str) -> int:
                     removed += int(store.delete_fact(user_id, kind, value) or 0)
                 except Exception:  # noqa: BLE001
                     pass
+        # كلام المحادثة نفسه كمان: لو الحاجة اتقالت في تبادل قديم، يفضل الموديل شايفها
+        if needle != "*":
+            data = store.load(user_id)
+            turns = data.get("turns") or []
+            def _hit(turn) -> bool:
+                text = turn[1] if isinstance(turn, (list, tuple)) and len(turn) > 1 else str(turn)
+                tw = {w for w in re.findall(r"[\w\u0621-\u064A]{3,}", (text or "").casefold())}
+                return bool(words) and words.issubset(tw)
+            drop = {i for i, t in enumerate(turns) if _hit(t)}
+            # الرد اللي جنب الجملة بيتشال معاها، وإلا يفضل رد مبهم في السياق
+            for i in list(drop):
+                if i + 1 < len(turns) and str(turns[i + 1][0]) == "model":
+                    drop.add(i + 1)
+            kept = [t for i, t in enumerate(turns) if i not in drop]
+            if len(kept) != len(turns):
+                store.save(user_id, data.get("profile") or "", kept)
     except Exception as exc:  # noqa: BLE001
         log.warning("mem_forget failed: %s", type(exc).__name__)
     return removed
