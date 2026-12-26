@@ -16639,6 +16639,12 @@ APP_UID_BASE = 5_000_000_000_000
 APP_DEV_PER_MIN = int(os.getenv("SANAD_APP_DEV_PER_MIN", "40") or 40)
 APP_DEV_PER_DAY = int(os.getenv("SANAD_APP_DEV_PER_DAY", "800") or 800)
 APP_IP_PER_MIN = int(os.getenv("SANAD_APP_IP_PER_MIN", "120") or 120)
+APP_IP_PER_DAY = int(os.getenv("SANAD_APP_IP_PER_DAY", "200") or 200)
+APP_GLOBAL_PER_DAY = int(os.getenv("SANAD_APP_GLOBAL_PER_DAY", "3000") or 3000)
+APP_GLOBAL_RESERVE = int(os.getenv("SANAD_APP_GLOBAL_RESERVE", "600") or 600)
+# هوية المالك على التطبيق (uid بتاع Firebase) لو حبينا نحجزله جزء من السقف العام
+APP_OWNER_UIDS = tuple(x.strip() for x in
+                       os.getenv("SANAD_OWNER_FB_UIDS", "").split(",") if x.strip())
 
 
 def _app_secret() -> str:
@@ -16754,6 +16760,28 @@ def _app_verify_token(token: str) -> dict | None:
         _APP_TOK_CACHE[cache_key] = (payload, exp or (now + 300))
     log.info("SANAD_APP token_ok")
     return payload
+
+
+def _app_client_ip(headers) -> str:
+    """عنوان العميل الحقيقي: CF-Connecting-IP، وبعده آخر قفزة في X-Forwarded-For.
+
+    أول قفزة في الهيدر بيكتبها العميل نفسه، فأي حد يقدر يلفّها ويعدّي الحد.
+    """
+    cf = (headers.get("CF-Connecting-IP") or "").strip()
+    if cf:
+        return cf[:64]
+    chain = [p.strip() for p in (headers.get("X-Forwarded-For") or "").split(",") if p.strip()]
+    if chain:
+        return chain[-1][:64]
+    return ""
+
+
+def _app_global_ok(is_owner: bool) -> bool:
+    """سقف عام لليوم. جزء محجوز للمالك، والباقي للكل."""
+    if is_owner:
+        return True
+    used = len([t for t in _APP_RL.get("global:day", ()) if time.time() - t < 86400.0])
+    return used < max(0, APP_GLOBAL_PER_DAY - APP_GLOBAL_RESERVE)
 
 
 def _app_rl_ok(bucket: str, cap: int, window: float) -> bool:
@@ -17105,11 +17133,15 @@ class _HealthHandler(BaseHTTPRequestHandler):
             log.info("SANAD_APP auth_fail bucket=origin")
             self._app_json(403, {"error": "bad_origin"})
             return
-        ip = ((self.headers.get("X-Forwarded-For") or "").split(",")[0].strip()
+        ip = (_app_client_ip(self.headers)
               or (self.client_address[0] if self.client_address else "") or "?")
         if not _app_rl_ok("ip:" + ip, APP_IP_PER_MIN, 60.0):
-            log.info("SANAD_APP rl bucket=ip")
+            log.info("SANAD_APP rl bucket=ip_min")
             self._app_json(429, {"error": "slow_down"})
+            return
+        if not _app_rl_ok("ipd:" + ip, APP_IP_PER_DAY, 86400.0):
+            log.info("SANAD_APP rl bucket=ip_day")
+            self._app_json(429, {"error": "daily"})
             return
         try:
             length = int(self.headers.get("Content-Length") or 0)
@@ -17151,6 +17183,13 @@ class _HealthHandler(BaseHTTPRequestHandler):
             log.info("SANAD_APP rl bucket=device_day")
             self._app_json(429, {"error": "daily"})
             return
+        is_owner = bool(fb_uid and fb_uid in APP_OWNER_UIDS) or bool(
+            (self.headers.get("X-Sanad-Key") or "").strip())
+        if not _app_global_ok(is_owner):
+            log.info("SANAD_APP rl bucket=global_day")
+            self._app_json(429, {"error": "busy"})
+            return
+        _app_rl_ok("global:day", APP_GLOBAL_PER_DAY, 86400.0)
         loop = _APP_STATE.get("loop")
         if loop is None or not loop.is_running():
             self._app_json(503, {"error": "starting"})
@@ -17253,6 +17292,25 @@ class _HealthHandler(BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:  # noqa: N802
         path, _, query = self.path.partition("?")
+        if path.rstrip("/") == "":
+            # الجذر: رد صغير ثابت — فحص الاستضافة ممكن يضرب هنا، ومن غير أي أرقام
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.send_header("Content-Length", "2")
+            self.end_headers()
+            self.wfile.write(b"ok")
+            return
+        if path.rstrip("/") not in ("", "/health") and not path.startswith("/e/"):
+            # كل مسار تاني: 404 للغريب (صفحة الامتحان /e/ عامة بتوكنها). مسارات الفحص الداخلية بس هي اللي بتفتح بمفتاحها،
+            # عشان ما ننشرش uptime ولا نسخة yt-dlp ولا نعرّف حد إيه اللي موجود.
+            want = os.environ.get("SANAD_SELFTEST_KEY") or ""
+            got = dict(p.split("=", 1) for p in query.split("&") if "=" in p).get("key", "")
+            if not want or got != want:
+                self.send_response(404)
+                self.send_header("Content-Type", "text/plain; charset=utf-8")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
         if path.rstrip("/") == "/selftest":
             want = os.environ.get("SANAD_SELFTEST_KEY") or ""
             got = dict(p.split("=", 1) for p in query.split("&") if "=" in p).get("key", "")
