@@ -7706,6 +7706,16 @@ def mem_forget(user_id: int, needle: str) -> int:
             kept = [t for i, t in enumerate(turns) if i not in drop]
             if len(kept) != len(turns):
                 store.save(user_id, data.get("profile") or "", kept)
+        # وكلام المحادثة المحفوظ في الجدول كمان: history() بيرجع له لما الذاكرة تبقى فاضية
+        with _lock:
+            db = _db()
+            if needle == "*":
+                db.execute("DELETE FROM messages WHERE user_id = ?", (user_id,))
+            else:
+                for word in words:
+                    db.execute("DELETE FROM messages WHERE user_id = ? AND content LIKE ?",
+                               (user_id, "%" + word + "%"))
+            db.commit()
     except Exception as exc:  # noqa: BLE001
         log.warning("mem_forget failed: %s", type(exc).__name__)
     return removed
