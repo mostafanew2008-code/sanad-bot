@@ -7690,22 +7690,27 @@ def mem_forget(user_id: int, needle: str) -> int:
                     removed += int(store.delete_fact(user_id, kind, value) or 0)
                 except Exception:  # noqa: BLE001
                     pass
-        # كلام المحادثة نفسه كمان: لو الحاجة اتقالت في تبادل قديم، يفضل الموديل شايفها
-        if needle != "*":
-            data = store.load(user_id)
-            turns = data.get("turns") or []
-            def _hit(turn) -> bool:
-                text = turn[1] if isinstance(turn, (list, tuple)) and len(turn) > 1 else str(turn)
-                tw = {w for w in re.findall(r"[\w\u0621-\u064A]{3,}", (text or "").casefold())}
-                return bool(words) and words.issubset(tw)
-            drop = {i for i, t in enumerate(turns) if _hit(t)}
+        # كلام المحادثة والبروفايل كمان: لو الحاجة اتقالت في تبادل قديم أو اتسجلت
+        # كتصحيح، الموديل يفضل شايفها حتى بعد ما الحقيقة تتمسح
+        def _hit(text) -> bool:
+            tw = {w for w in re.findall(r"[\w\u0621-\u064A]{3,}", str(text or "").casefold())}
+            return bool(words) and words.issubset(tw)
+        data = store.load(user_id)
+        turns = data.get("turns") or []
+        profile = data.get("profile") or ""
+        if needle == "*":
+            kept, new_profile = [], ""
+        else:
+            drop = {i for i, t in enumerate(turns)
+                    if _hit(t[1] if isinstance(t, (list, tuple)) and len(t) > 1 else t)}
             # الرد اللي جنب الجملة بيتشال معاها، وإلا يفضل رد مبهم في السياق
             for i in list(drop):
                 if i + 1 < len(turns) and str(turns[i + 1][0]) == "model":
                     drop.add(i + 1)
             kept = [t for i, t in enumerate(turns) if i not in drop]
-            if len(kept) != len(turns):
-                store.save(user_id, data.get("profile") or "", kept)
+            new_profile = "\n".join(ln for ln in profile.splitlines() if not _hit(ln))
+        if kept != turns or new_profile != profile:
+            store.save(user_id, new_profile, kept)
         # وكلام المحادثة المحفوظ في الجدول كمان: history() بيرجع له لما الذاكرة تبقى فاضية
         with _lock:
             db = _db()

@@ -108,6 +108,15 @@ assert all("سامح" not in str(t) for t in turns_left), turns_left
 assert len(turns_left) == 2, turns_left
 print("النسيان بيمسح كلام المحادثة اللي فيه الحاجة وبيسيب الباقي (PASS)")
 
+# سطر البروفايل كمان: «صاحبي التاني» بيتقرا تصحيح، فالسطر بيتسجل في البروفايل
+STORE.save(UID, "تصحيح من المستخدم: صاحبي التاني اسمه سامح\nسطر تاني مالهوش لازمة", [])
+bot.mem_remember(UID, "افتكر إن صاحبي التاني اسمه سامح", "تمام")
+bot.mem_forget(UID, "سامح")
+prof = STORE.load(UID)["profile"]
+assert "سامح" not in prof, prof
+assert "سطر تاني" in prof, prof
+print("النسيان بيمسح سطر البروفايل اللي فيه الحاجة وبيسيب الباقي (PASS)")
+
 removed_all = bot.mem_forget(UID, "*")
 assert removed_all == len(left), (removed_all, left)
 assert STORE.facts(UID) == []
