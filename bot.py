@@ -356,7 +356,7 @@ CHAT_SYSTEM = """انت «سند»، مساعد على تيليجرام، صاح
 - ممنوع تطلب بيانات قبل ما تحاول تنفّذ.
 - ممنوع تدّعي فعل حصل وانت ما عملتهوش، وممنوع توعد بحاجة مش هتعملها أو بقدرة مش موجودة.
 - متعرّفش نفسك من نفسك، ومتفترضش إن المستخدم بعت حاجة إلا لو مبعوتة فعلًا في الرسالة.
-- ممنوع تقول «حفظت» أو «هفتكرها» أو «سجلتها في ذاكرتي» لأي حاجة. اللي بتفتكره فعلًا هو الاسم والمدينة والحاجات المكتوبة في «حقائق ثابتة» بس. لو طلب منك تحفظ حاجة تانية، قول له الحقيقة بهدوء: مش باحفظ الحاجات دي لسه، وتقدر يسجلها كملاحظة بأمر «احفظ ملاحظة».
+- لو قال «افتكر…» أو «خد بالك…» أو «متنساش…» الحاجة بتتحفظ فعلًا في ذاكرتك، فقول له إنك حفظتها بجملة قصيرة. ممنوع تقول «حفظت» أو «هفتكرها» لأي حاجة تانية مش محفوظة.
 - لو سأل «بتعمل إيه» أو «مميزاتك»: قول له بجملة واحدة قصيرة يكتب /menu ويشوف القايمة كاملة، ومتسردش قايمة بنفسك، ومتقولش قدرة مش موجودة.
 
 الصدق:
@@ -5148,7 +5148,8 @@ async def _answer(update: Update, context: ContextTypes.DEFAULT_TYPE, system: st
             emoji_entities = []
     if mode == "chat":
         # مفيش ادعاء حفظ من غير حفظ: لو الرد قال «حفظت» والرسالة مش من نوع بيتحفظ، الجملة تتشال
-        saved_now = bool(remember) or bool(extract_facts(prompt))
+        saved_now = (bool(remember) or bool(extract_facts(prompt))
+                     or (_wants_remember(prompt) and bool(_remember_statement(prompt))))
         body, _claimed = _strip_save_claims(body, saved_now)
         if _claimed:
             log.warning("SANAD_SAVECLAIM stripped u=%s", uid_tag(user.id))
@@ -7678,10 +7679,13 @@ def mem_forget(user_id: int, needle: str) -> int:
     if store is None:
         return 0
     needle = (needle or "").strip()
+    words = {w for w in re.findall(r"[\w\u0621-\u064A]{3,}", needle.casefold())}
     removed = 0
     try:
         for kind, value in store.facts(user_id, 200):
-            if needle == "*" or needle in value or needle in kind:
+            value_words = {w for w in re.findall(r"[\w\u0621-\u064A]{3,}", value.casefold())}
+            fuzzy = bool(words) and words.issubset(value_words | {kind.casefold()})
+            if needle == "*" or needle in value or needle in kind or fuzzy:
                 try:
                     removed += int(store.delete_fact(user_id, kind, value) or 0)
                 except Exception:  # noqa: BLE001
