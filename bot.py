@@ -16807,7 +16807,8 @@ def _app_origin_ok(origin: str) -> bool:
 
 def _app_origins() -> tuple[str, ...]:
     raw = os.getenv("SANAD_APP_ORIGINS",
-                    "https://sanad-ai.web.app,https://sanad-ai.firebaseapp.com")
+                    "https://sanad-ai.web.app,https://sanad-ai.firebaseapp.com,"
+                    "https://sanad-ai--test-p9bifiyp.web.app")
     return tuple(o.strip().rstrip("/") for o in raw.split(",") if o.strip())
 
 
