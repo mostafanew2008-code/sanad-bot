@@ -15,6 +15,7 @@ os.environ["SANAD_CHAT_SECRET"] = SECRET
 bot.init(os.path.join(os.environ.get("TMPDIR", "/tmp"), "tts-test"))
 
 FAKE = b"ID3" + b"\x00" * 200
+GFAKE = b"ID3" + b"\x11" * 300
 CHUNKS = [b"ID3aaa", b"bbbb", b"cc"]
 CALLS = {"stream": 0, "speak": 0}
 
@@ -37,7 +38,13 @@ async def stream_dead(self, text, voice, connector=None):
     yield b""  # pragma: no cover
 
 
+async def fake_google(text, lang="ar"):
+    CALLS["google"] = CALLS.get("google", 0) + 1
+    return GFAKE
+
+
 bot.speak = fake_speak
+bot._google_tts = fake_google
 
 server = bot.ThreadingHTTPServer(("127.0.0.1", 0), bot._HealthHandler)
 port = server.server_address[1]
@@ -86,11 +93,14 @@ print("نفس النص تاني: من الكاش من غير نداء جديد (
 
 bot._HealthHandler._tts_stream = stream_dead
 status, headers, body = post("/tts", {"text": "نص جديد خالص للاحتياطي"}, {"X-Sanad-Key": SECRET})
-assert status == 200 and body == FAKE, (status, body[:20])
-assert headers.get("Content-Length") == str(len(FAKE)), headers
-print("البثّ فشل: بيرجع للملف الكامل بمحتوى صحيح (PASS)")
+assert status == 200 and body == GFAKE, (status, body[:20])
+assert headers.get("Content-Length") == str(len(GFAKE)), headers
+assert CALLS.get("google") == 1, CALLS
+print("edge فشل: المزوّد الاحتياطي بيرد صوت كامل (PASS)")
 
 bot._HealthHandler._tts_stream = stream_ok
+bot._TTS_EDGE["cool_until"] = 0.0
+bot._TTS_EDGE["fails"] = 0
 out: dict = {}
 
 

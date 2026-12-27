@@ -16820,11 +16820,35 @@ TTS_CONNECT_TIMEOUT = int(os.getenv("SANAD_TTS_CONNECT_TIMEOUT", "4") or 4)
 TTS_RECEIVE_TIMEOUT = int(os.getenv("SANAD_TTS_RECEIVE_TIMEOUT", "10") or 10)
 # خدمة الصوت بترفض اتصالين مع بعض من نفس العنوان، فبنسلسل التوليد بدل ما نرجع خطأ
 TTS_QUEUE_WAIT = float(os.getenv("SANAD_TTS_QUEUE_WAIT", "25") or 25)
+TTS_GOOGLE_TIMEOUT = float(os.getenv("SANAD_TTS_GOOGLE_TIMEOUT", "10") or 10)
 _TTS_LOCK = threading.Lock()
 # نفس النص بيتكرر كتير (رد + إعادة محاولة من التطبيق): بنحتفظ بالصوت شوية
 _TTS_CACHE: dict[tuple[str, str], tuple[float, bytes]] = {}
 _TTS_CACHE_TTL = float(os.getenv("SANAD_TTS_CACHE_TTL", "900") or 900)
 _TTS_CACHE_MAX = int(os.getenv("SANAD_TTS_CACHE_MAX", "16") or 16)
+
+
+# edge-tts مجاني وغير رسمي، وبيرفض أحيانًا كل النداءات من نفس العنوان لفترة.
+# لما يفشل مرتين ورا بعض بنستريح منه دقيقتين ونستخدم المزوّد التاني على طول.
+_TTS_EDGE = {"fails": 0, "cool_until": 0.0}
+_TTS_EDGE_COOL_SECONDS = float(os.getenv("SANAD_TTS_EDGE_COOL", "120") or 120)
+TTS_GOOGLE_URL = "https://translate.google.com/translate_tts"
+
+
+async def _google_tts(text: str, lang: str = "ar") -> bytes:
+    """مزوّد صوت احتياطي مجاني من غير مفتاح: بيقسّم النص لأجزاء صغيرة ويجمعها."""
+    clean = _tts_clean(text) or "."
+    parts = [clean[i:i + 170] for i in range(0, len(clean), 170)]
+    out = bytearray()
+    async with httpx.AsyncClient(timeout=8.0,
+                                 headers={"User-Agent": "Mozilla/5.0"}) as client:
+        for part in parts:
+            resp = await client.get(TTS_GOOGLE_URL, params={
+                "ie": "UTF-8", "q": part, "tl": lang, "client": "tw-ob"})
+            if resp.status_code != 200 or not resp.content:
+                raise RuntimeError(f"google tts {resp.status_code}")
+            out.extend(resp.content)
+    return bytes(out)
 
 
 def _tts_cache_get(voice: str, text: str) -> bytes:
@@ -17533,17 +17557,42 @@ class _HealthHandler(BaseHTTPRequestHandler):
             connector = None
         stream = None
         first = b""
-        for attempt in range(1, TTS_ATTEMPTS + 1):
+        edge_ok = time.monotonic() >= _TTS_EDGE["cool_until"]
+        if edge_ok:
             try:
                 stream = self._tts_stream(text, voice, connector)
                 first = loop.run_until_complete(
                     asyncio.wait_for(stream.__anext__(), TTS_FIRST_CHUNK_TIMEOUT))
             except Exception as exc:  # noqa: BLE001 — مهلة أو انقطاع
-                log.warning("SANAD_TTS attempt %d/%d failed type=%s",
-                            attempt, TTS_ATTEMPTS, type(exc).__name__)
+                log.warning("SANAD_TTS edge_failed type=%s", type(exc).__name__)
                 first, stream = b"", None
-                continue
-            break
+        if not first:
+            _TTS_EDGE["fails"] += 1
+            if _TTS_EDGE["fails"] >= 2:
+                _TTS_EDGE["cool_until"] = time.monotonic() + _TTS_EDGE_COOL_SECONDS
+                _TTS_EDGE["fails"] = 0
+                log.warning("SANAD_TTS edge_cool %.0fs", _TTS_EDGE_COOL_SECONDS)
+            try:
+                audio = loop.run_until_complete(
+                    asyncio.wait_for(_google_tts(text), TTS_GOOGLE_TIMEOUT))
+            except Exception as exc:  # noqa: BLE001
+                log.warning("SANAD_TTS google_failed type=%s", type(exc).__name__)
+                audio = b""
+            if audio:
+                loop.close()
+                _tts_cache_put(voice, text, audio)
+                log.info("SANAD_TTS ok mode=google chars=%d bytes=%d ms=%d",
+                         len(text), len(audio),
+                         int((time.monotonic() - started) * 1000))
+                self.send_response(200)
+                self._app_cors()
+                self.send_header("Content-Type", "audio/mpeg")
+                self.send_header("Content-Length", str(len(audio)))
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                self.wfile.write(audio)
+                return
+        _TTS_EDGE["fails"] = 0
         if not first:
             # مسار احتياطي: تسجيل كامل مرة واحدة، وبعدها بنرد بملف كامل
             loop.close()
