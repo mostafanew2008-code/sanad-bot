@@ -11586,17 +11586,6 @@ async def post_stop(app: Application) -> None:
             pass
 
 
-async def _tts_warmup() -> None:
-    """تسخين خدمة الصوت بعد التشغيل: أول طلب من المستخدم ما يدفعش تمن اتصال بارد."""
-    await asyncio.sleep(3)
-    try:
-        with tempfile.TemporaryDirectory(prefix="tts-warm-") as workdir:
-            await speak("أهلاً", VOICE_REPLY_VOICE, Path(workdir) / "warm.mp3", attempts=1)
-        log.info("SANAD_TTS warmup ok")
-    except Exception as exc:  # noqa: BLE001 — التسخين رفاهية، وفشله مش مشكلة
-        log.warning("SANAD_TTS warmup failed type=%s", type(exc).__name__)
-
-
 async def post_init(app: Application) -> None:
     # شات التطبيق: بنحفظ الـapp والـloop عشان مسار /chat يشتغل جوّه نفس الدورة
     try:
@@ -11607,11 +11596,6 @@ async def post_init(app: Application) -> None:
                  bool(_app_secret()), len(_app_origins()))
     except Exception as exc:  # noqa: BLE001
         log.warning("SANAD_APP init_skip %s", type(exc).__name__)
-
-    try:
-        asyncio.create_task(_tts_warmup())
-    except Exception as exc:  # noqa: BLE001
-        log.warning("SANAD_TTS warmup_skip %s", type(exc).__name__)
 
     try:
         await asyncio.to_thread(restore_reminders)
