@@ -16818,6 +16818,33 @@ TTS_FIRST_CHUNK_TIMEOUT = float(os.getenv("SANAD_TTS_FIRST_TIMEOUT", "6") or 6)
 TTS_CHUNK_TIMEOUT = float(os.getenv("SANAD_TTS_CHUNK_TIMEOUT", "10") or 10)
 TTS_CONNECT_TIMEOUT = int(os.getenv("SANAD_TTS_CONNECT_TIMEOUT", "4") or 4)
 TTS_RECEIVE_TIMEOUT = int(os.getenv("SANAD_TTS_RECEIVE_TIMEOUT", "10") or 10)
+# خدمة الصوت بترفض اتصالين مع بعض من نفس العنوان، فبنسلسل التوليد بدل ما نرجع خطأ
+TTS_QUEUE_WAIT = float(os.getenv("SANAD_TTS_QUEUE_WAIT", "25") or 25)
+_TTS_LOCK = threading.Lock()
+# نفس النص بيتكرر كتير (رد + إعادة محاولة من التطبيق): بنحتفظ بالصوت شوية
+_TTS_CACHE: dict[tuple[str, str], tuple[float, bytes]] = {}
+_TTS_CACHE_TTL = float(os.getenv("SANAD_TTS_CACHE_TTL", "900") or 900)
+_TTS_CACHE_MAX = int(os.getenv("SANAD_TTS_CACHE_MAX", "16") or 16)
+
+
+def _tts_cache_get(voice: str, text: str) -> bytes:
+    item = _TTS_CACHE.get((voice, text))
+    if not item:
+        return b""
+    stamp, audio = item
+    if time.monotonic() - stamp > _TTS_CACHE_TTL:
+        _TTS_CACHE.pop((voice, text), None)
+        return b""
+    return audio
+
+
+def _tts_cache_put(voice: str, text: str, audio: bytes) -> None:
+    if not audio:
+        return
+    if len(_TTS_CACHE) >= _TTS_CACHE_MAX:
+        oldest = min(_TTS_CACHE.items(), key=lambda kv: kv[1][0])[0]
+        _TTS_CACHE.pop(oldest, None)
+    _TTS_CACHE[(voice, text)] = (time.monotonic(), audio)
 _TTS_VOICE_RE = re.compile(r"^[a-z]{2,3}-[A-Z]{2}-[A-Za-z]{2,}Neural$")
 APP_IP_PER_DAY = int(os.getenv("SANAD_APP_IP_PER_DAY", "200") or 200)
 APP_GLOBAL_PER_DAY = int(os.getenv("SANAD_APP_GLOBAL_PER_DAY", "3000") or 3000)
@@ -17475,8 +17502,28 @@ class _HealthHandler(BaseHTTPRequestHandler):
         if not _TTS_VOICE_RE.match(voice):
             self._app_json(400, {"error": "bad_voice"})
             return
-        # بثّ: بنستنى أول جزء صوت بس، وبعدين بنكتب كل جزء أول ما ييجي.
-        # كده التطبيق يبدأ يشغّل الصوت في أقل من ثانية حتى لو الجملة كلها اتأخرت.
+        cached = _tts_cache_get(voice, text)
+        if cached:
+            log.info("SANAD_TTS cache_hit chars=%d bytes=%d", len(text), len(cached))
+            self.send_response(200)
+            self._app_cors()
+            self.send_header("Content-Type", "audio/mpeg")
+            self.send_header("Content-Length", str(len(cached)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(cached)
+            return
+        if not _TTS_LOCK.acquire(timeout=TTS_QUEUE_WAIT):
+            log.info("SANAD_TTS rl bucket=queue")
+            self._app_json(503, {"error": "busy"})
+            return
+        try:
+            self._tts_synth_and_send(started, text, voice)
+        finally:
+            _TTS_LOCK.release()
+
+    def _tts_synth_and_send(self, started: float, text: str, voice: str) -> None:
+        """التوليد نفسه — بيتنادى تحت القفل، وبيحفظ الصوت في الكاش لو خلص."""
         loop = asyncio.new_event_loop()
         connector = None
         try:
@@ -17503,7 +17550,7 @@ class _HealthHandler(BaseHTTPRequestHandler):
             workdir = tempfile.mkdtemp(prefix="tts-")
             out = Path(workdir) / "reply.mp3"
             try:
-                asyncio.run(asyncio.wait_for(speak(text, voice, out, attempts=1), 12))
+                asyncio.run(asyncio.wait_for(speak(text, voice, out, attempts=1), 8))
                 audio = out.read_bytes()
             except Exception as exc:  # noqa: BLE001
                 log.warning("SANAD_TTS failed type=%s", type(exc).__name__)
@@ -17514,6 +17561,7 @@ class _HealthHandler(BaseHTTPRequestHandler):
             if not audio:
                 self._app_json(502, {"error": "tts_empty"})
                 return
+            _tts_cache_put(voice, text, audio)
             log.info("SANAD_TTS ok mode=buffered chars=%d voice=%s bytes=%d ms=%d",
                      len(text), voice, len(audio), int((time.monotonic() - started) * 1000))
             self.send_response(200)
@@ -17533,6 +17581,7 @@ class _HealthHandler(BaseHTTPRequestHandler):
         self.send_header("X-Accel-Buffering", "no")
         self.end_headers()
         total = 0
+        collected = bytearray(first)
         first_ms = int((time.monotonic() - started) * 1000)
         try:
             self.wfile.write(first)
@@ -17552,6 +17601,7 @@ class _HealthHandler(BaseHTTPRequestHandler):
                 self.wfile.write(piece)
                 self.wfile.flush()
                 total += len(piece)
+                collected.extend(piece)
         except Exception as exc:  # noqa: BLE001 — العميل قفل أو الخدمة قطعت
             log.warning("SANAD_TTS stream_broken type=%s bytes=%d", type(exc).__name__, total)
         finally:
@@ -17561,6 +17611,7 @@ class _HealthHandler(BaseHTTPRequestHandler):
                 except Exception:  # noqa: BLE001
                     pass
             loop.close()
+        _tts_cache_put(voice, text, bytes(collected))
         log.info("SANAD_TTS ok mode=stream chars=%d voice=%s bytes=%d first_ms=%d ms=%d",
                  len(text), voice, total, first_ms,
                  int((time.monotonic() - started) * 1000))

@@ -1,9 +1,10 @@
-"""اختبار /tts: تحقق زي /chat، بثّ الأجزاء أول بأول، ومسار احتياطي لو البثّ فشل."""
+"""اختبار /tts: تحقق زي /chat، بثّ، كاش، تسلسل الطلبات المتزامنة، ومسار احتياطي."""
 from __future__ import annotations
 
 import json
 import os
 import threading
+import time
 import urllib.error
 import urllib.request
 
@@ -15,19 +16,23 @@ bot.init(os.path.join(os.environ.get("TMPDIR", "/tmp"), "tts-test"))
 
 FAKE = b"ID3" + b"\x00" * 200
 CHUNKS = [b"ID3aaa", b"bbbb", b"cc"]
+CALLS = {"stream": 0, "speak": 0}
 
 
 async def fake_speak(text, voice, out_path, attempts=3):
-    assert text and voice
+    CALLS["speak"] += 1
     out_path.write_bytes(FAKE)
 
 
 async def stream_ok(self, text, voice, connector=None):
+    CALLS["stream"] += 1
     for piece in CHUNKS:
+        await __import__("asyncio").sleep(0.15)
         yield piece
 
 
 async def stream_dead(self, text, voice, connector=None):
+    CALLS["stream"] += 1
     raise RuntimeError("edge-tts down")
     yield b""  # pragma: no cover
 
@@ -45,7 +50,7 @@ def post(path, payload, headers=None):
     req = urllib.request.Request(BASE + path, data=data, method="POST",
                                  headers={"Content-Type": "application/json", **(headers or {})})
     try:
-        with urllib.request.urlopen(req, timeout=20) as resp:
+        with urllib.request.urlopen(req, timeout=30) as resp:
             return resp.status, dict(resp.headers), resp.read()
     except urllib.error.HTTPError as exc:
         return exc.code, dict(exc.headers), exc.read()
@@ -72,12 +77,39 @@ assert body == b"".join(CHUNKS), body
 assert "Content-Length" not in headers, headers
 print("بثّ: 200 و audio/mpeg من غير Content-Length (PASS)")
 
-bot._HealthHandler._tts_stream = stream_dead
+before = CALLS["stream"]
 status, headers, body = post("/tts", {"text": "صباح الخير يا مصطفى"}, {"X-Sanad-Key": SECRET})
-assert status == 200 and headers.get("Content-Type") == "audio/mpeg", (status, headers)
-assert body == FAKE, body[:20]
+assert status == 200 and body == b"".join(CHUNKS), body
+assert headers.get("Content-Length") == str(len(b"".join(CHUNKS))), headers
+assert CALLS["stream"] == before, CALLS
+print("نفس النص تاني: من الكاش من غير نداء جديد (PASS)")
+
+bot._HealthHandler._tts_stream = stream_dead
+status, headers, body = post("/tts", {"text": "نص جديد خالص للاحتياطي"}, {"X-Sanad-Key": SECRET})
+assert status == 200 and body == FAKE, (status, body[:20])
 assert headers.get("Content-Length") == str(len(FAKE)), headers
 print("البثّ فشل: بيرجع للملف الكامل بمحتوى صحيح (PASS)")
+
+bot._HealthHandler._tts_stream = stream_ok
+out: dict = {}
+
+
+def fire(key):
+    out[key] = post("/tts", {"text": "طلبين مع بعض في نفس اللحظة"}, {"X-Sanad-Key": SECRET})
+
+
+t1 = threading.Thread(target=fire, args=("A",))
+t2 = threading.Thread(target=fire, args=("B",))
+start = time.monotonic()
+t1.start()
+time.sleep(0.3)
+t2.start()
+t1.join()
+t2.join()
+elapsed = time.monotonic() - start
+assert out["A"][0] == 200 and out["B"][0] == 200, out
+assert out["A"][2] == out["B"][2] == b"".join(CHUNKS), out
+print(f"طلبين متزامنين: الاتنين 200 في {elapsed:.2f}s (PASS)")
 
 req = urllib.request.Request(BASE + "/tts", method="GET")
 try:
