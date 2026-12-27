@@ -10995,6 +10995,7 @@ async def _import_ics(update, context, document) -> None:
 
 
 REMIND_MAX_SEND_FAILS = 5
+REMIND_RETRY_DELAY = 2.0  # محاولة تانية بعد وقفة قصيرة قبل ما نستنى الدورة الجاية
 _remind_send_fails: dict[int, int] = {}
 
 
@@ -11017,17 +11018,25 @@ async def _deliver_due_reminders(app: Application) -> int:
         try:
             await app.bot.send_message(int(row["user_id"]), body)
         except TelegramError as exc:
-            fails = _remind_send_fails.get(rid, 0) + 1
-            _remind_send_fails[rid] = fails
-            log.warning("reminder %s send failed (%d/%d): %s user=%s detail=%s",
-                        rid, fails, REMIND_MAX_SEND_FAILS, type(exc).__name__,
-                        row["user_id"], str(exc)[:120])
-            if fails >= REMIND_MAX_SEND_FAILS:
-                _remind_send_fails.pop(rid, None)
-                mark_reminder_sent(rid)
-                log.warning("reminder %s dropped after %d failed sends user=%s",
-                            rid, fails, row["user_id"])
-            continue
+            # محاولة تانية فورًا بعد وقفة قصيرة: معظم الأخطاء دي 502 لحظية من تيليجرام
+            log.warning("reminder %s retry_after_error user=%s detail=%s",
+                        rid, row["user_id"], str(exc)[:120])
+            await asyncio.sleep(REMIND_RETRY_DELAY)
+            try:
+                await app.bot.send_message(int(row["user_id"]), body)
+            except TelegramError as exc2:
+                fails = _remind_send_fails.get(rid, 0) + 1
+                _remind_send_fails[rid] = fails
+                log.warning("reminder %s send failed (%d/%d): %s user=%s detail=%s",
+                            rid, fails, REMIND_MAX_SEND_FAILS, type(exc2).__name__,
+                            row["user_id"], str(exc2)[:120])
+                if fails >= REMIND_MAX_SEND_FAILS:
+                    _remind_send_fails.pop(rid, None)
+                    mark_reminder_sent(rid)
+                    log.warning("reminder %s dropped after %d failed sends user=%s",
+                                rid, fails, row["user_id"])
+                continue
+            log.info("reminder %s retry_ok user=%s", rid, row["user_id"])
         _remind_send_fails.pop(rid, None)
         mark_reminder_sent(rid)
         delivered += 1
@@ -11412,6 +11421,16 @@ async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
     if isinstance(err, Forbidden):
         log.warning("SANAD_ERROR user_blocked type=%s", name)
         return
+    # نوع التحديث وهدفه في السطر نفسه: من غيرهم الخطأ بيقول «NetworkError» وبس
+    # وما نعرفش هو رد على رسالة ولا إرسال من مهمة في الخلفية
+    upd_type = getattr(update, "effective_type", None) if isinstance(update, Update) else None
+    target = " chat=-"
+    if isinstance(update, Update):
+        chat = getattr(update, "effective_chat", None)
+        if chat is not None:
+            target = " chat=%s" % getattr(chat, "id", "-")
+    log.error("SANAD_ERR type=%s upd=%s%s detail=%s", name,
+              getattr(upd_type, "name", upd_type or "none"), target, str(err)[:160])
     log.exception("unhandled error type=%s", name, exc_info=err)
     message = getattr(update, "effective_message", None) if isinstance(update, Update) else None
     if message is None:
