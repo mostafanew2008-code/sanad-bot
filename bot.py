@@ -16806,6 +16806,9 @@ APP_UID_BASE = 5_000_000_000_000
 APP_DEV_PER_MIN = int(os.getenv("SANAD_APP_DEV_PER_MIN", "40") or 40)
 APP_DEV_PER_DAY = int(os.getenv("SANAD_APP_DEV_PER_DAY", "800") or 800)
 APP_IP_PER_MIN = int(os.getenv("SANAD_APP_IP_PER_MIN", "120") or 120)
+APP_TTS_PER_DAY = int(os.getenv("SANAD_APP_TTS_PER_DAY", "150") or 150)
+TTS_MAX_CHARS = int(os.getenv("SANAD_TTS_MAX_CHARS", "900") or 900)
+_TTS_VOICE_RE = re.compile(r"^[a-z]{2,3}-[A-Z]{2}-[A-Za-z]{2,}Neural$")
 APP_IP_PER_DAY = int(os.getenv("SANAD_APP_IP_PER_DAY", "200") or 200)
 APP_GLOBAL_PER_DAY = int(os.getenv("SANAD_APP_GLOBAL_PER_DAY", "3000") or 3000)
 APP_GLOBAL_RESERVE = int(os.getenv("SANAD_APP_GLOBAL_RESERVE", "600") or 600)
@@ -17391,6 +17394,101 @@ class _HealthHandler(BaseHTTPRequestHandler):
             return
         self._app_json(200, result)
 
+    def _tts_post(self) -> None:
+        """POST /tts — نص عربي بيرجع ملف mp3 (edge-tts، صوت شاكر افتراضيًا).
+
+        نفس تحقق /chat: مفتاح أو توكن فايربيز، ونفس حدود الـIP والسقف العام،
+        وزوّد حد يومي للصوت عشان محدش يستخدمه مولّد كلام مجاني.
+        """
+        started = time.monotonic()
+        auth = (self.headers.get("Authorization") or "").strip()
+        token_user = None
+        if auth.lower().startswith("bearer "):
+            token_user = _app_verify_token(auth[7:])
+            if token_user is None:
+                log.info("SANAD_TTS auth_fail bucket=token")
+                self._app_json(401, {"error": "bad_token"})
+                return
+        key_ok = False
+        if token_user is None:
+            secret = _app_secret()
+            if not secret:
+                self._app_json(503, {"error": "tts_off"})
+                return
+            key = (self.headers.get("X-Sanad-Key") or "").strip()
+            key_ok = bool(key) and hmac.compare_digest(key, secret)
+            if not key_ok:
+                log.info("SANAD_TTS auth_fail bucket=key")
+                self._app_json(403, {"error": "bad_key"})
+                return
+        origin = (self.headers.get("Origin") or "").strip().rstrip("/")
+        if origin and token_user is None and not _app_origin_ok(origin):
+            log.info("SANAD_TTS auth_fail bucket=origin")
+            self._app_json(403, {"error": "bad_origin"})
+            return
+        ip = (_app_client_ip(self.headers)
+              or (self.client_address[0] if self.client_address else "") or "?")
+        if not _app_rl_ok("ip:" + ip, APP_IP_PER_MIN, 60.0):
+            self._app_json(429, {"error": "slow_down"})
+            return
+        fb_uid = (token_user or {}).get("uid")
+        who = ("fb:" + fb_uid) if fb_uid else ("key:" + _mask_ip(ip))
+        if not _app_rl_ok("tts:" + who, APP_TTS_PER_DAY, 86400.0):
+            log.info("SANAD_TTS rl bucket=day")
+            self._app_json(429, {"error": "daily"})
+            return
+        is_owner = key_ok or bool(fb_uid and fb_uid in APP_OWNER_UIDS)
+        if not _app_global_ok(is_owner):
+            self._app_json(429, {"error": "busy"})
+            return
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            length = 0
+        if length > 8000:
+            self._app_json(413, {"error": "too_big"})
+            return
+        raw = self.rfile.read(max(0, min(length, 8000))) if length else b"{}"
+        try:
+            data = json.loads(raw.decode("utf-8", "replace") or "{}")
+        except Exception:  # noqa: BLE001
+            self._app_json(400, {"error": "bad_json"})
+            return
+        if not isinstance(data, dict):
+            self._app_json(400, {"error": "bad_json"})
+            return
+        text = str(data.get("text") or "").strip()[:TTS_MAX_CHARS]
+        voice = (str(data.get("voice") or "").strip() or VOICE_REPLY_VOICE)
+        if not text:
+            self._app_json(400, {"error": "empty"})
+            return
+        if not _TTS_VOICE_RE.match(voice):
+            self._app_json(400, {"error": "bad_voice"})
+            return
+        workdir = tempfile.mkdtemp(prefix="tts-")
+        out = Path(workdir) / "reply.mp3"
+        try:
+            asyncio.run(speak(text, voice, out, attempts=2))
+            audio = out.read_bytes()
+        except Exception as exc:  # noqa: BLE001 — خدمة الصوت بتفصل أحيانًا
+            log.warning("SANAD_TTS failed type=%s", type(exc).__name__)
+            self._app_json(502, {"error": "tts_failed"})
+            return
+        finally:
+            shutil.rmtree(workdir, ignore_errors=True)
+        if not audio:
+            self._app_json(502, {"error": "tts_empty"})
+            return
+        log.info("SANAD_TTS ok chars=%d voice=%s bytes=%d ms=%d",
+                 len(text), voice, len(audio), int((time.monotonic() - started) * 1000))
+        self.send_response(200)
+        self._app_cors()
+        self.send_header("Content-Type", "audio/mpeg")
+        self.send_header("Content-Length", str(len(audio)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(audio)
+
     def _admin_mem_post(self) -> None:
         """قراءة/تنظيف ذاكرة مستخدم — بنفس المفتاح المشترك، ومحدش غيرنا بيعرفه."""
         secret = _app_secret()
@@ -17436,6 +17534,9 @@ class _HealthHandler(BaseHTTPRequestHandler):
         path, _, _query = self.path.partition("?")
         if path.rstrip("/") == "/chat":
             self._app_chat_post()
+            return
+        if path.rstrip("/") == "/tts":
+            self._tts_post()
             return
         if path.rstrip("/") == "/admin/mem":
             self._admin_mem_post()
