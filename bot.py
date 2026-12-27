@@ -16831,7 +16831,7 @@ _TTS_CACHE_MAX = int(os.getenv("SANAD_TTS_CACHE_MAX", "16") or 16)
 # edge-tts مجاني وغير رسمي، وبيرفض أحيانًا كل النداءات من نفس العنوان لفترة.
 # لما يفشل مرتين ورا بعض بنستريح منه دقيقتين ونستخدم المزوّد التاني على طول.
 _TTS_EDGE = {"fails": 0, "cool_until": 0.0}
-_TTS_EDGE_COOL_SECONDS = float(os.getenv("SANAD_TTS_EDGE_COOL", "120") or 120)
+_TTS_EDGE_COOL_SECONDS = float(os.getenv("SANAD_TTS_EDGE_COOL", "900") or 900)
 TTS_GOOGLE_URL = "https://translate.google.com/translate_tts"
 
 
