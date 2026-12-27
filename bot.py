@@ -17548,6 +17548,19 @@ class _HealthHandler(BaseHTTPRequestHandler):
 
     def _tts_synth_and_send(self, started: float, text: str, voice: str) -> None:
         """التوليد نفسه — بيتنادى تحت القفل، وبيحفظ الصوت في الكاش لو خلص."""
+        # ممكن يكون الطلب اللي كان شغال قبلنا خلّص نفس النص وحفظه
+        cached = _tts_cache_get(voice, text)
+        if cached:
+            log.info("SANAD_TTS cache_hit_after_wait chars=%d bytes=%d",
+                     len(text), len(cached))
+            self.send_response(200)
+            self._app_cors()
+            self.send_header("Content-Type", "audio/mpeg")
+            self.send_header("Content-Length", str(len(cached)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(cached)
+            return
         loop = asyncio.new_event_loop()
         connector = None
         try:
