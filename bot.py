@@ -2127,7 +2127,13 @@ def _openai_messages(system: str, history: list[tuple[str, str]], user_text: str
 # -------------------------------------------------------------------- Gemini
 
 # كل موديل بيتعلم مرة واحدة إزاي نقفل «التفكير» بتاعه (أسرع رد)
-_THINK_MODE: dict[str, str] = {}
+# موديلات اتأكدنا إنها بترفض thinkingBudget وبتحتاج thinkingLevel: بنبدأ بيها كده
+# من أول لحظة، عشان أول رد بعد أي restart ما يدفعش نداء ميت (400) قبل ما يظبط نفسه.
+_THINK_LEVEL_MODELS = tuple(
+    m.strip() for m in os.getenv("SANAD_THINK_LEVEL_MODELS", "gemini-3.5-flash-lite").split(",")
+    if m.strip()
+)
+_THINK_MODE: dict[str, str] = {m: "level" for m in _THINK_LEVEL_MODELS}
 # لما التفكير يبقى شغال، بيتحسب من نفس سقف الرد. السقف ده زيادة عليه،
 # عشان الرد الظاهر يبقى له ميزانيته الكاملة مهما فكّر الموديل.
 THINK_ALLOWANCE = int(os.getenv("SANAD_THINK_ALLOWANCE", "512") or 512)
@@ -2437,7 +2443,8 @@ async def _gemini_any(client, settings, model, system, contents, max_tokens,
             _STREAM_BLOCKED.add(model)
         if model not in _STREAM_ERR_LOGGED:
             _STREAM_ERR_LOGGED.add(model)
-            log.warning("gemini/%s stream off, body=%s", model, detail[:400])
+            # جسم الخطأ كامل مرة واحدة لكل موديل: هو اللي بيقول الحقل الغلط بالظبط
+            log.warning("gemini/%s stream off, body=%s", model, detail[:1500])
         else:
             log.warning("gemini/%s stream failed: %s — من غير بث", model, detail[:80])
         return await _gemini(client, settings, model, system, contents, max_tokens,
