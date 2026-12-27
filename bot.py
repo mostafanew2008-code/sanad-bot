@@ -11544,6 +11544,10 @@ async def _selftest(settings: Settings) -> None:
     log.info("SELFTEST خلص")
 
 
+# حد النوم في الخطة المجانية ١٥ دقيقة من غير زيارات، فبنبعت كل ٣ دقايق بهامش
+KEEPWARM_SECONDS = float(os.getenv("SANAD_KEEPWARM_SECONDS", "180") or 180)
+
+
 async def keep_warm(app: Application) -> None:
     """البوت بيصحّي نفسه: نداء دوري على رابطه العام عشان الاستضافة المجانية ما تنيمهوش.
 
@@ -11555,7 +11559,7 @@ async def keep_warm(app: Application) -> None:
     target = url + "/health"
     while True:
         try:
-            await asyncio.sleep(240)
+            await asyncio.sleep(KEEPWARM_SECONDS)
             async with httpx.AsyncClient(timeout=20.0) as client:
                 resp = await client.get(target)
             logging.getLogger("sanad.keepwarm").info(
@@ -17465,29 +17469,89 @@ class _HealthHandler(BaseHTTPRequestHandler):
         if not _TTS_VOICE_RE.match(voice):
             self._app_json(400, {"error": "bad_voice"})
             return
-        workdir = tempfile.mkdtemp(prefix="tts-")
-        out = Path(workdir) / "reply.mp3"
+        # بثّ: بنستنى أول جزء صوت بس، وبعدين بنكتب كل جزء أول ما ييجي.
+        # كده التطبيق يبدأ يشغّل الصوت في أقل من ثانية حتى لو الجملة كلها اتأخرت.
+        loop = asyncio.new_event_loop()
+        stream = self._tts_stream(text, voice)
+        first = b""
         try:
-            asyncio.run(speak(text, voice, out, attempts=2))
-            audio = out.read_bytes()
+            first = loop.run_until_complete(stream.__anext__())
+        except StopAsyncIteration:
+            first = b""
         except Exception as exc:  # noqa: BLE001 — خدمة الصوت بتفصل أحيانًا
-            log.warning("SANAD_TTS failed type=%s", type(exc).__name__)
-            self._app_json(502, {"error": "tts_failed"})
+            log.warning("SANAD_TTS stream_failed type=%s", type(exc).__name__)
+            first = b""
+        if not first:
+            # مسار احتياطي: تسجيل كامل مرة واحدة، وبعدها بنرد بملف كامل
+            loop.close()
+            workdir = tempfile.mkdtemp(prefix="tts-")
+            out = Path(workdir) / "reply.mp3"
+            try:
+                asyncio.run(speak(text, voice, out, attempts=2))
+                audio = out.read_bytes()
+            except Exception as exc:  # noqa: BLE001
+                log.warning("SANAD_TTS failed type=%s", type(exc).__name__)
+                self._app_json(502, {"error": "tts_failed"})
+                return
+            finally:
+                shutil.rmtree(workdir, ignore_errors=True)
+            if not audio:
+                self._app_json(502, {"error": "tts_empty"})
+                return
+            log.info("SANAD_TTS ok mode=buffered chars=%d voice=%s bytes=%d ms=%d",
+                     len(text), voice, len(audio), int((time.monotonic() - started) * 1000))
+            self.send_response(200)
+            self._app_cors()
+            self.send_header("Content-Type", "audio/mpeg")
+            self.send_header("Content-Length", str(len(audio)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(audio)
             return
-        finally:
-            shutil.rmtree(workdir, ignore_errors=True)
-        if not audio:
-            self._app_json(502, {"error": "tts_empty"})
-            return
-        log.info("SANAD_TTS ok chars=%d voice=%s bytes=%d ms=%d",
-                 len(text), voice, len(audio), int((time.monotonic() - started) * 1000))
+        # HTTP/1.0 من غير Content-Length: الجسم بينتهي لما الاتصال يقفل،
+        # والمتصفح بيقرأ الأجزاء أول بأول
         self.send_response(200)
         self._app_cors()
         self.send_header("Content-Type", "audio/mpeg")
-        self.send_header("Content-Length", str(len(audio)))
         self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Accel-Buffering", "no")
         self.end_headers()
-        self.wfile.write(audio)
+        total = 0
+        first_ms = int((time.monotonic() - started) * 1000)
+        try:
+            self.wfile.write(first)
+            self.wfile.flush()
+            total += len(first)
+            while True:
+                try:
+                    piece = loop.run_until_complete(stream.__anext__())
+                except StopAsyncIteration:
+                    break
+                if not piece:
+                    continue
+                self.wfile.write(piece)
+                self.wfile.flush()
+                total += len(piece)
+        except Exception as exc:  # noqa: BLE001 — العميل قفل أو الخدمة قطعت
+            log.warning("SANAD_TTS stream_broken type=%s bytes=%d", type(exc).__name__, total)
+        finally:
+            loop.close()
+        log.info("SANAD_TTS ok mode=stream chars=%d voice=%s bytes=%d first_ms=%d ms=%d",
+                 len(text), voice, total, first_ms,
+                 int((time.monotonic() - started) * 1000))
+
+    async def _tts_stream(self, text: str, voice: str):
+        """أجزاء mp3 من edge-tts واحدة واحدة، من غير ما نجمع الملف كله في الرام."""
+        try:
+            import edge_tts
+        except ImportError as exc:  # pragma: no cover
+            raise RuntimeError("edge-tts مش متسطبة") from exc
+        communicate = edge_tts.Communicate(_tts_clean(text) or ".", voice)
+        async for piece in communicate.stream():
+            if piece.get("type") == "audio":
+                data = piece.get("data") or b""
+                if data:
+                    yield data
 
     def _admin_mem_post(self) -> None:
         """قراءة/تنظيف ذاكرة مستخدم — بنفس المفتاح المشترك، ومحدش غيرنا بيعرفه."""
