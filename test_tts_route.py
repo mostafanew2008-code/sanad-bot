@@ -22,12 +22,12 @@ async def fake_speak(text, voice, out_path, attempts=3):
     out_path.write_bytes(FAKE)
 
 
-async def stream_ok(self, text, voice):
+async def stream_ok(self, text, voice, connector=None):
     for piece in CHUNKS:
         yield piece
 
 
-async def stream_dead(self, text, voice):
+async def stream_dead(self, text, voice, connector=None):
     raise RuntimeError("edge-tts down")
     yield b""  # pragma: no cover
 
